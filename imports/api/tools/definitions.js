@@ -44,7 +44,7 @@ export const TOOL_DEFINITIONS = [
         projectId: { type: 'string', description: 'Optional project id to scope the filter' },
         important: { type: 'boolean', description: 'Filter by importance flag (true for important tasks only)' },
         urgent: { type: 'boolean', description: 'Filter by urgency flag (true for urgent tasks only)' },
-        compact: { type: 'boolean', description: 'Omit the notes field (it dominates the payload: an unscoped call can exceed 400 KB). Use it for listings, then read a task by id when needed' },
+        compact: { type: 'boolean', description: 'Omit the notes field (it dominates the payload: an unscoped call can exceed 400 KB). Use it for listings, then read tasks by id with tool_collectionQuery {collection:"tasks", where:{_id:{in:["<id>"]}}} (this tool has no ids filter)' },
         limit: { type: 'integer', minimum: 1, description: 'Return at most this many tasks; total still reports the full match count' }
       }
     }
