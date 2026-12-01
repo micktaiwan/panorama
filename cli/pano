@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""pano: a thin CLI over the Panorama MCP server (JSON-RPC tools/call on /mcp).
+
+Built so scripts can read and write Panorama from Bash in one call instead of
+chaining MCP calls. No new API: every command is one or more `tools/call`.
+
+  pano tools                       list tools (name + first line of description)
+  pano schema <tool>               input schema of a tool
+  pano call <tool> ['<json>'|-]    call any tool, print its JSON payload
+  pano projects [--all]            one line per project (not done, by default)
+  pano tasks [-p P]... [--active]  one line per task (open ones by default)
+  pano notes -p P                  one line per note of a project
+  pano note <noteId>               the note's markdown, ready to read
+  pano query <collection> [where]  tool_collectionQuery, paged past the 200 cap
+
+Output: compact tab-separated lines by default; --json prints the JSON payload (no-op on `call`/`schema`, which always do);
+--fields a,b,c picks the columns. Errors go to stderr with a non-zero exit code:
+  1 tool error (unknown tool, bad argument, not found)   2 usage
+  3 authentication (401)                                 4 server unreachable
+
+Config: PANO_URL (default http://localhost:4000/mcp) and PANO_KEY (default: the
+Authorization header of mcpServers.panorama in ~/.claude.json, read at runtime).
+"""
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+DEFAULT_URL = 'http://localhost:4000/mcp'
+OPEN_STATUSES = ['todo', 'in_progress', 'testing']
+PAGE = 200  # server cap of tool_collectionQuery
+
+EXIT_TOOL, EXIT_USAGE, EXIT_AUTH, EXIT_DOWN = 1, 2, 3, 4
+
+
+class PanoError(Exception):
+    def __init__(self, message, code=EXIT_TOOL):
+        super().__init__(message)
+        self.code = code
+
+
+# ---------------------------------------------------------------- transport
+
+def auth_header():
+    key = os.environ.get('PANO_KEY')
+    if key:
+        return key if key.lower().startswith('bearer ') else f'Bearer {key}'
+    path = os.environ.get('PANO_CLAUDE_JSON', os.path.expanduser('~/.claude.json'))
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+        return cfg['mcpServers']['panorama']['headers']['Authorization']
+    except (OSError, KeyError, ValueError) as e:
+        raise PanoError(f'no API key: set PANO_KEY or add mcpServers.panorama.headers.Authorization '
+                        f'to {path} ({type(e).__name__}: {e})', EXIT_AUTH)
+
+
+def rpc(method, params):
+    url = os.environ.get('PANO_URL', DEFAULT_URL)
+    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
+    req = urllib.request.Request(url, data=body, method='POST', headers={
+        'Content-Type': 'application/json',
+        'Authorization': auth_header(),
+    })
+    timeout = float(os.environ.get('PANO_TIMEOUT', '60'))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors='replace')
+        try:
+            detail = json.loads(detail)['error']['message']
+        except (ValueError, KeyError, TypeError):
+            pass
+        code = EXIT_AUTH if e.code in (401, 403) else EXIT_TOOL
+        raise PanoError(f'HTTP {e.code}: {detail}', code)
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+        reason = getattr(e, 'reason', e)
+        raise PanoError(f'Panorama MCP server unreachable at {url}: {reason}', EXIT_DOWN)
+    try:
+        msg = json.loads(raw)
+    except ValueError:
+        raise PanoError(f'non-JSON reply from {url}: {raw[:200]!r}')
+    if msg.get('error'):
+        raise PanoError(msg['error'].get('message') or json.dumps(msg['error']))
+    return msg.get('result')
+
+
+# The server refuses more than 10 calls of one tool per 2 s (imports/api/tools/middleware.js).
+RATE_WINDOW, RATE_MAX = 2.0, 8
+_calls, _calls_lock = {}, threading.Lock()
+
+
+def throttle(tool):
+    while True:
+        with _calls_lock:
+            now = time.monotonic()
+            recent = [t for t in _calls.get(tool, []) if now - t < RATE_WINDOW]
+            if len(recent) < RATE_MAX:
+                _calls[tool] = recent + [now]
+                return
+            wait = RATE_WINDOW - (now - recent[0]) + 0.05
+        time.sleep(wait)
+
+
+def call(tool, args=None):
+    """Call a tool and return its parsed payload ({data, summary, metadata} or a tool's own shape)."""
+    for attempt in range(4):
+        throttle(tool)
+        try:
+            return call_once(tool, args)
+        except PanoError as e:
+            if 'Rate limit exceeded' not in str(e) or attempt == 3:
+                raise
+            time.sleep(RATE_WINDOW)
+
+
+def call_once(tool, args):
+    result = rpc('tools/call', {'name': tool, 'arguments': args or {}})
+    texts = [c.get('text', '') for c in (result or {}).get('content', []) if c.get('type') == 'text']
+    text = '\n'.join(texts)
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = text
+    if result.get('isError') or (isinstance(payload, dict) and payload.get('error')):
+        err = payload.get('error') if isinstance(payload, dict) else payload
+        if isinstance(err, dict):
+            err = err.get('message', '') + (f" ({err['suggestion']})" if err.get('suggestion') else '')
+        raise PanoError(f'{tool}: {err}')
+    return payload
+
+
+def data_of(payload):
+    return payload.get('data', payload) if isinstance(payload, dict) else payload
+
+
+def list_tools():
+    return (rpc('tools/list', {}) or {}).get('tools', [])
+
+
+def query_all(collection, where=None, select=None, sort=None, limit=None):
+    """tool_collectionQuery paged by _id (keyset), so results are not cut at 200."""
+    out, last_id = [], None
+    while True:
+        page_where = dict(where or {})
+        if last_id:
+            page_where = {'and': [page_where, {'_id': {'gt': last_id}}]} if where else {'_id': {'gt': last_id}}
+        want = PAGE if limit is None else min(PAGE, limit - len(out))
+        args = {'collection': collection, 'limit': want, 'sort': {'_id': 1}}
+        if page_where:
+            args['where'] = page_where
+        if select:
+            args['select'] = sorted(set(select) | {'_id'})
+        docs = data_of(call('tool_collectionQuery', args)).get(collection, [])
+        out.extend(docs)
+        if len(docs) < want or (limit is not None and len(out) >= limit):
+            break
+        last_id = docs[-1]['_id']
+    if sort:
+        # Paging forces _id order, so the caller's sort is applied here (missing values last).
+        for key, direction in reversed(list(sort.items())):
+            present = [d for d in out if d.get(key) is not None]
+            missing = [d for d in out if d.get(key) is None]
+            present.sort(key=lambda d: d[key], reverse=direction < 0)
+            out = present + missing
+    return out
+
+
+# ---------------------------------------------------------------- formatting
+
+def cell(v):
+    if v is None:
+        return '-'
+    if isinstance(v, bool):
+        return 'yes' if v else 'no'
+    if isinstance(v, (list, dict)):
+        return json.dumps(v, ensure_ascii=False)
+    s = str(v)
+    if len(s) >= 20 and s[4:5] == '-' and s[10:11] == 'T':  # ISO datetime -> date
+        s = s[:10]
+    return s.replace('\t', ' ').replace('\n', ' ')
+
+
+def print_rows(rows, fields, as_json):
+    if as_json:
+        json.dump(rows, sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write('\n')
+        return
+    for r in rows:
+        print('\t'.join(cell(r.get(f)) for f in fields))
+
+
+def parse_fields(value, default):
+    return [f.strip() for f in value.split(',') if f.strip()] if value else default
+
+
+def parse_json_arg(text, what):
+    if text == '-':
+        text = sys.stdin.read()
+    try:
+        return json.loads(text)
+    except ValueError as e:
+        raise PanoError(f'{what} is not valid JSON: {e}', EXIT_USAGE)
+
+
+# ---------------------------------------------------------------- projects
+
+def fetch_projects(include_all=False):
+    """All projects, or the live ones: status not 'done'. A project with no status
+    ('n/a' in the UI) counts as live: many real, busy projects never got one.
+    The where DSL and select both ignore project status, so this filters client side."""
+    projects = query_all('projects')
+    return projects if include_all else [p for p in projects if p.get('status') != 'done']
+
+
+def resolve_projects(refs):
+    """Turn ids or names (case-insensitive, exact then substring) into project docs."""
+    projects = fetch_projects(include_all=True)
+    by_id = {p['_id']: p for p in projects}
+    out = []
+    for ref in refs:
+        if ref in by_id:
+            out.append(by_id[ref])
+            continue
+        low = ref.lower()
+        exact = [p for p in projects if (p.get('name') or '').lower() == low]
+        hits = exact or [p for p in projects if low in (p.get('name') or '').lower()]
+        if len(hits) == 1:
+            out.append(hits[0])
+        elif not hits:
+            raise PanoError(f'no project matches "{ref}"')
+        else:
+            names = ', '.join(f"{p['name']} ({p['_id']})" for p in hits)
+            raise PanoError(f'"{ref}" matches several projects: {names}')
+    return out
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_tools(a):
+    tools = list_tools()
+    if a.json:
+        json.dump(tools, sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write('\n')
+        return
+    for t in tools:
+        desc = (t.get('description') or '').strip().split('\n')[0]
+        params = ','.join((t.get('inputSchema') or {}).get('properties', {}).keys())
+        print(f"{t['name']}\t{params}\t{desc[:120]}")
+
+
+def cmd_schema(a):
+    name = a.tool if a.tool.startswith('tool_') else f'tool_{a.tool}'
+    for t in list_tools():
+        if t['name'] == name:
+            json.dump(t, sys.stdout, ensure_ascii=False, indent=1)
+            sys.stdout.write('\n')
+            return
+    raise PanoError(f'Unknown tool: {name}')
+
+
+def cmd_call(a):
+    name = a.tool if a.tool.startswith('tool_') else f'tool_{a.tool}'
+    args = parse_json_arg(a.args, 'arguments') if a.args else {}
+    payload = call(name, args)
+    out = data_of(payload) if a.data else payload
+    json.dump(out, sys.stdout, ensure_ascii=False, indent=None if a.compact else 1)
+    sys.stdout.write('\n')
+
+
+PROJECT_FIELDS = ['_id', 'name', 'status', 'targetDate']
+
+
+def cmd_projects(a):
+    fields = parse_fields(a.fields, PROJECT_FIELDS)
+    rows = fetch_projects(include_all=a.all)
+    rows.sort(key=lambda p: (p.get('name') or '').lower())
+    print_rows(rows, fields, a.json)
+
+
+# tool_collectionQuery and tool_tasksFilter only see tasks the key's user created. In a shared
+# project, co-members' tasks come from tool_tasksByProject, which returns every non-done,
+# non-idea task of the project whoever created it (and only the fields it returns).
+BY_PROJECT_STATUSES = {'todo', 'in_progress', 'testing', 'cancelled'}
+
+
+def shared_tasks(projects):
+    """Tasks of shared projects via tool_tasksByProject, which sees every member's tasks."""
+    def one(p):
+        tasks = data_of(call('tool_tasksByProject', {'projectId': p['_id'], 'compact': True})).get('tasks', [])
+        return [{'_id': t.pop('id'), **t} for t in tasks]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return [t for chunk in pool.map(one, projects) for t in chunk]
+
+
+def tasks_by_query(projects, statuses, fields, raw):
+    clauses = []
+    if projects is not None:
+        clauses.append({'projectId': {'in': [p['_id'] for p in projects]}})
+    if statuses:
+        # A task with no status is a todo for the UI (`task.status || 'todo'`).
+        clause = {'status': {'in': statuses}}
+        if 'todo' in statuses:
+            clause = {'or': [clause, {'status': {'eq': None}}]}
+        clauses.append(clause)
+    where = clauses[0] if len(clauses) == 1 else ({'and': clauses} if clauses else None)
+    select = None if raw else sorted(set(fields) | {'projectId', 'deadline', 'title', 'status',
+                                                    'isUrgent', 'isImportant'})
+    return query_all('tasks', where=where, select=select)
+
+
+def keep_task(t, statuses, a):
+    if statuses and (t.get('status') or 'todo') not in statuses:
+        return False
+    if a.due_before and not (t.get('deadline') and t['deadline'][:len(a.due_before)] <= a.due_before):
+        return False
+    if a.important and not t.get('isImportant'):
+        return False
+    if a.urgent and not t.get('isUrgent'):
+        return False
+    return True
+
+
+TASK_FIELDS = ['_id', 'title', 'status', 'deadline']
+
+
+def cmd_tasks(a):
+    fields = parse_fields(a.fields, TASK_FIELDS)
+    if a.project and a.active:
+        raise PanoError('use either -p or --active', EXIT_USAGE)
+    if a.active:
+        projects = fetch_projects()
+    elif a.project:
+        projects = resolve_projects(a.project)
+    else:
+        projects = None  # all tasks of the user
+    statuses = OPEN_STATUSES if a.status is None else (
+        None if a.status == 'all' else [s.strip() for s in a.status.split(',') if s.strip()])
+    if projects is not None and not projects:
+        print_rows([], fields, a.json)
+        return
+    tasks = tasks_by_query(projects, statuses, fields, raw=a.json and not a.fields)
+    shared = [p for p in (projects or []) if len(p.get('memberIds') or []) > 1]
+    if shared and statuses and set(statuses) <= BY_PROJECT_STATUSES:
+        seen = {t['_id'] for t in tasks}
+        tasks += [t for t in shared_tasks(shared) if t['_id'] not in seen]
+    elif shared:
+        names = ', '.join(p['name'] for p in shared[:5]) + ('...' if len(shared) > 5 else '')
+        print(f"pano: note: for statuses done/idea, shared projects ({names}) list only "
+              f"the tasks you created", file=sys.stderr)
+    tasks = [t for t in tasks if keep_task(t, statuses, a)]
+    tasks.sort(key=lambda t: (t.get('deadline') is None, t.get('deadline') or '', (t.get('title') or '').lower()))
+    if a.limit is not None:
+        tasks = tasks[:a.limit]
+
+    if not a.group:
+        print_rows(tasks, fields, a.json)
+        return
+    names = {p['_id']: p.get('name') for p in (projects or [])}
+    if projects is None:
+        names = {p['_id']: p.get('name') for p in fetch_projects(include_all=True)}
+    groups = {}
+    for t in tasks:
+        groups.setdefault(t.get('projectId'), []).append(t)
+    order = sorted(groups, key=lambda pid: (names.get(pid) or '~').lower())
+    if a.json:
+        out = [{'projectId': pid, 'project': names.get(pid), 'tasks': groups[pid]} for pid in order]
+        json.dump(out, sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write('\n')
+        return
+    for i, pid in enumerate(order):
+        if i:
+            print()
+        print(f"## {names.get(pid) or '(no project)'} ({pid or '-'}) {len(groups[pid])}")
+        print_rows(groups[pid], fields, False)
+
+
+NOTE_FIELDS = ['_id', 'title', 'updatedAt']
+
+
+def cmd_notes(a):
+    fields = parse_fields(a.fields, NOTE_FIELDS)
+    projects = resolve_projects(a.project)
+    where = {'projectId': {'in': [p['_id'] for p in projects]}}
+    select = None if a.json and not a.fields else sorted(set(fields) | {'updatedAt'})
+    notes = query_all('notes', where=where, select=select, limit=a.limit)
+    notes.sort(key=lambda n: n.get('updatedAt') or '', reverse=True)
+    print_rows(notes, fields, a.json)
+
+
+def cmd_note(a):
+    note = data_of(call('tool_noteById', {'noteId': a.noteId})).get('note')
+    if not note:
+        raise PanoError(f'Note not found: {a.noteId}')
+    if a.json:
+        json.dump(note, sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write('\n')
+        return
+    if not a.body:
+        print(f"# {note.get('title') or '(untitled)'}")
+        print(f"<!-- id={note.get('id') or a.noteId} project={note.get('projectId') or '-'} "
+              f"updated={note.get('updatedAt') or '-'} -->")
+        print()
+    content = note.get('content') or ''
+    sys.stdout.write(content if content.endswith('\n') or not content else content + '\n')
+
+
+def cmd_query(a):
+    where = parse_json_arg(a.where, 'where') if a.where else None
+    sort = parse_json_arg(a.sort, 'sort') if a.sort else None
+    fields = parse_fields(a.fields, None)
+    rows = query_all(a.collection, where=where, select=fields, sort=sort, limit=a.limit)
+    if a.json or not fields:
+        json.dump(rows, sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write('\n')
+        return
+    print_rows(rows, fields, False)
+
+
+# ---------------------------------------------------------------- main
+
+def build_parser():
+    p = argparse.ArgumentParser(prog='pano', description=__doc__.split('\n\n')[1],
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    s = sub.add_parser('tools', help='list tools from tools/list')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_tools)
+
+    s = sub.add_parser('schema', help='input schema of a tool')
+    s.add_argument('tool')
+    s.add_argument('--json', action='store_true', help='no-op: schema always prints JSON')
+    s.set_defaults(fn=cmd_schema)
+
+    s = sub.add_parser('call', help='call any tool; args as JSON, or - for stdin')
+    s.add_argument('tool', help='tool name, with or without the tool_ prefix')
+    s.add_argument('args', nargs='?')
+    s.add_argument('--data', action='store_true', help='print only the data part of the payload')
+    s.add_argument('--compact', action='store_true', help='single-line JSON')
+    s.add_argument('--json', action='store_true', help='no-op: call always prints JSON')
+    s.set_defaults(fn=cmd_call)
+
+    s = sub.add_parser('projects', help='one line per project: id, name, status, targetDate')
+    s.add_argument('--all', action='store_true', help="include projects whose status is 'done'")
+    s.add_argument('--fields')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_projects)
+
+    s = sub.add_parser('tasks', help='one line per task: id, title, status, deadline')
+    s.add_argument('-p', '--project', action='append', help='project id or name (repeatable)')
+    s.add_argument('--active', action='store_true', help="tasks of every project not 'done'")
+    s.add_argument('--status', help=f"comma list, or 'all' (default: {','.join(OPEN_STATUSES)})")
+    s.add_argument('--due-before', help='ISO date: deadline <= this')
+    s.add_argument('--important', action='store_true')
+    s.add_argument('--urgent', action='store_true')
+    s.add_argument('--group', action='store_true', help='group by project')
+    s.add_argument('--limit', type=int)
+    s.add_argument('--fields')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_tasks)
+
+    s = sub.add_parser('notes', help='one line per note of a project: id, title, updatedAt')
+    s.add_argument('-p', '--project', action='append', required=True)
+    s.add_argument('--limit', type=int)
+    s.add_argument('--fields')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_notes)
+
+    s = sub.add_parser('note', help="a note's markdown")
+    s.add_argument('noteId')
+    s.add_argument('--body', action='store_true', help='content only, no header')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_note)
+
+    s = sub.add_parser('query', help='tool_collectionQuery without the 200 cap')
+    s.add_argument('collection')
+    s.add_argument('where', nargs='?', help='where DSL as JSON, or - for stdin')
+    s.add_argument('--fields', help='select, comma list (enables compact lines)')
+    s.add_argument('--sort', help='JSON, e.g. {"updatedAt":-1}')
+    s.add_argument('--limit', type=int)
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_query)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except PanoError as e:
+        print(f'pano: {e}', file=sys.stderr)
+        return e.code
+    except BrokenPipeError:
+        sys.stderr.close()
+        return 0
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

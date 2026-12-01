@@ -129,6 +129,8 @@ Deploy via `./deploy.sh` (Meteor Up). First-time setup: `source ~/.env.secrets &
 
 Run with: `meteor test --once --driver-package meteortesting:mocha`. Test files: `**/__tests__/**/*.js` or `**/*.test.js`
 
+The `pano` CLI (`cli/pano`, Python stdlib, symlinked as `~/.local/bin/pano`) is a thin client of the MCP endpoint for scripts; its tests run without Meteor against an in-process fake: `python3 cli/test_pano.py`.
+
 ### Verifying a UI Change in the Running Client
 
 Grepping the client bundle is a dead end: `client-rspack.js` — at `/__rspack__/client-rspack.js` on the app and
@@ -161,6 +163,6 @@ Two things that do measure a UI change:
 - A note lock (`lockedBy`) means an editor tab holds unsaved changes: the UI takes it on the first keystroke and releases it on save. The editor saves its whole buffer, so a tool write in between is erased by the next Save, even for the same user (whom `notes.update` lets through). Tool handlers refuse with `NOTE_HAS_UNSAVED_EDITS` via `unsavedEditsError` (`imports/api/tools/handlers.js`); guarded by `editNote.server.test.js` § "tool writes into a note with unsaved editor changes".
 - Tool descriptions in `definitions.js` are single-quoted strings: an English contraction (`editor's`, `anyone's`) ends the string and breaks the whole server. Rephrase without the apostrophe, then `node --input-type=module --check < imports/api/tools/definitions.js`.
 
-### MCP-First Policy (When Working with Panorama Data)
+### CLI-First Policy (When Working with Panorama Data)
 
-**Always use MCP tools first** to access Panorama data. Never bypass to mongosh without exhausting MCP options. MCP tools support partial updates, batch operations, and specialized filters. Use `tool_collectionQuery` with `COMMON_QUERIES` from `imports/api/tools/helpers.js` for advanced patterns. If no tool fits, create one (see `docs/panorama_mcp_tool_creation.md`).
+**Use the `pano` CLI first** (`pano --help`), even for a single read or write: it calls the same MCP tools (`pano call <tool> '<json>'` reaches every one of them) and prints compact one-line-per-object output, a fraction of the context an MCP call costs (2026-12-01: 61 KB vs 945 KB for the open tasks of every project). `mcp__panorama__*` only when Bash is unavailable. Never bypass to mongosh without exhausting these options. MCP tools support partial updates, batch operations, and specialized filters. Use `tool_collectionQuery` with `COMMON_QUERIES` from `imports/api/tools/helpers.js` for advanced patterns. If no tool fits, create one (see `docs/panorama_mcp_tool_creation.md`).

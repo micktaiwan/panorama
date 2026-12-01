@@ -6,6 +6,10 @@
 
 The Panorama MCP server implements the **Model Context Protocol (MCP)** to expose Panorama's 20 workspace tools to AI assistants like Claude, Cursor, and other MCP-compatible clients.
 
+### Command-line client
+
+For scripts and for Claude Code, prefer the `pano` CLI (`cli/pano`, installed as `~/.local/bin/pano`) over raw MCP calls: one Bash call can chain many tool calls, and output is compact (one line per task, project or note; `--json` for the raw payload). `pano --help` lists the commands; `pano call <tool> '<json>'` reaches any tool.
+
 ### Architecture
 
 ```

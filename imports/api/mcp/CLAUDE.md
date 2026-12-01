@@ -33,6 +33,10 @@ curl -X POST http://localhost:4000/mcp \
   -d '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"tool_projectsList","arguments":{}},"id":1}'
 ```
 
+## CLI client: `pano`
+
+`cli/pano` (symlinked as `~/.local/bin/pano`) is a thin client of this endpoint and the preferred way for Claude Code to use Panorama: `pano tools`, `pano call <tool> '<json>'`, plus compact commands (`projects`, `tasks`, `notes`, `note`, `query`). It reads the key from `mcpServers.panorama` in `~/.claude.json`. Changing a tool's name, arguments or payload shape (`{data, summary, metadata}`, `{error: {message}}`) can break it: run `python3 cli/test_pano.py` and a live `pano` call after such a change.
+
 ## Structure
 
 - `server/routes.js` - HTTP endpoint setup
