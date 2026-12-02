@@ -89,7 +89,7 @@ def tool(name, args):
             docs.sort(key=lambda d: d['_id'])
         docs = docs[:min(200, args.get('limit') or 50)]
         if args.get('select'):
-            keep = set(args['select']) & (WHERE_FIELDS[coll] | {'updatedAt'})
+            keep = (set(args['select']) & (WHERE_FIELDS[coll] | {'updatedAt'})) | {'_id'}  # the server always returns _id
             docs = [{k: v for k, v in d.items() if k in keep} for d in docs]
         return {'data': {coll: docs, 'total': len(docs)}, 'summary': '', 'metadata': {}}
     if name == 'tool_tasksByProject':
@@ -181,6 +181,15 @@ class PanoTest(unittest.TestCase):
         code, out, _ = run('call', 'noteById', '{"noteId":"n1"}', '--data')
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['note']['title'], 'Hello')
+
+    def test_call_rewrites_guessed_argument_names(self):
+        code, out, err = run('call', 'collectionQuery',
+                             '{"collection":"tasks","filter":{"_id":"t1"},"fields":["title"]}', '--data')
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['tasks'], [{'_id': 't1', 'title': 'b task'}])
+        self.assertIn('takes "select", not "fields"', err)
+        code, out, _ = run('call', 'noteById', '{"id":"n1"}', '--data')
+        self.assertEqual((code, json.loads(out)['note']['id']), (0, 'n1'))
 
     def test_unknown_tool_exits_1_on_stderr(self):
         code, out, err = run('call', 'nope')

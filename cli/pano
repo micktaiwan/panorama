@@ -11,9 +11,9 @@ chaining MCP calls. No new API: every command is one or more `tools/call`.
   pano tasks [-p P]... [--active]  one line per task (open ones by default)
   pano notes -p P                  one line per note of a project
   pano note <noteId>               the note's markdown, ready to read
-  pano query <collection> [where]  tool_collectionQuery, paged past the 200 cap
+  pano query <collection> [where]  tool_collectionQuery, paged past the 200 cap (JSON unless --fields a,b)
 
-Output: compact tab-separated lines by default; --json prints the JSON payload (no-op on `call`/`schema`, which always do);
+Output: compact tab-separated lines by default (except `query`, which prints JSON unless --fields is given); --json prints the JSON payload (no-op on `call`/`schema`, which always do);
 --fields a,b,c picks the columns. Errors go to stderr with a non-zero exit code:
   1 tool error (unknown tool, bad argument, not found)   2 usage
   3 authentication (401)                                 4 server unreachable
@@ -266,9 +266,28 @@ def cmd_schema(a):
     raise PanoError(f'Unknown tool: {name}')
 
 
+# Argument names callers keep guessing, mapped to the tool's real ones. pano's own commands
+# say `--fields`, so `pano call tool_collectionQuery '{"fields":…}'` is the guess it invites.
+ARG_ALIASES = {
+    'tool_collectionQuery': {'fields': 'select', 'filter': 'where', 'selector': 'where', 'query': 'where'},
+    'tool_noteById': {'id': 'noteId'},
+}
+
+
+def apply_aliases(name, args):
+    if not isinstance(args, dict):
+        return args
+    for wrong, right in ARG_ALIASES.get(name, {}).items():
+        if wrong in args and right not in args:
+            args[right] = args.pop(wrong)
+            print(f'pano: note: {name} takes "{right}", not "{wrong}" (rewritten; see pano schema {name})',
+                  file=sys.stderr)
+    return args
+
+
 def cmd_call(a):
     name = a.tool if a.tool.startswith('tool_') else f'tool_{a.tool}'
-    args = parse_json_arg(a.args, 'arguments') if a.args else {}
+    args = apply_aliases(name, parse_json_arg(a.args, 'arguments') if a.args else {})
     payload = call(name, args)
     out = data_of(payload) if a.data else payload
     json.dump(out, sys.stdout, ensure_ascii=False, indent=None if a.compact else 1)
@@ -482,7 +501,7 @@ def build_parser():
 
     s = sub.add_parser('query', help='tool_collectionQuery without the 200 cap')
     s.add_argument('collection')
-    s.add_argument('where', nargs='?', help='where DSL as JSON, or - for stdin')
+    s.add_argument('where', nargs='?', help='where DSL as JSON, or - for stdin; operators: eq ne lt lte gt gte in nin (no regex, no $ prefix)')
     s.add_argument('--fields', help='select, comma list (enables compact lines)')
     s.add_argument('--sort', help='JSON, e.g. {"updatedAt":-1}')
     s.add_argument('--limit', type=int)
