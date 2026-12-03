@@ -7,6 +7,8 @@ chaining MCP calls. No new API: every command is one or more `tools/call`.
   pano tools                       list tools (name + first line of description)
   pano schema <tool>               input schema of a tool
   pano call <tool> ['<json>'|-]    call any tool, print its JSON payload
+     A JSON arg with a quote inside it — an apostrophe in French text, say — closes
+     the shell's single-quoting early: pass it on stdin instead, `pano call <tool> - < args.json`.
   pano projects [--all]            one line per project (not done, by default)
   pano tasks [-p P]... [--active]  one line per task (open ones by default)
   pano task <taskId>...            one or more tasks by id, with tags and notes
@@ -542,7 +544,19 @@ def build_parser():
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        # A JSON argument the shell split: an apostrophe inside a '…' payload closes
+        # the string, so the tail arrives as separate words. Name the fix, don't
+        # leave argparse's opaque "unrecognized arguments".
+        if args.cmd in ('call', 'query') and any(not t.startswith('-') for t in extra):
+            target = 'call <tool>' if args.cmd == 'call' else 'query <collection>'
+            print('pano: the JSON argument was split by the shell — a quote inside it (an '
+                  "apostrophe in a single-quoted payload, say) closed the string early.\n"
+                  f'Pass the JSON on stdin instead:  pano {target} - < args.json', file=sys.stderr)
+            return EXIT_USAGE
+        parser.error(f'unrecognized arguments: {" ".join(extra)}')
     try:
         args.fn(args)
     except PanoError as e:

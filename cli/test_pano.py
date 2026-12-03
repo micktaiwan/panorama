@@ -218,6 +218,26 @@ class PanoTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('not valid JSON', err)
 
+    def test_split_json_hints_stdin(self):
+        # An apostrophe inside a single-quoted payload closes the shell string, so the
+        # tail arrives as extra words. The error must name the stdin fix, not just
+        # argparse's "unrecognized arguments".
+        code, out, err = run('call', 'updateTask',
+                             '{"taskId":"t1","appendNotes":"le message d', 'Ariadne"}')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('split by the shell', err)
+        self.assertIn('- < args.json', err)
+
+    def test_call_reads_json_from_stdin(self):
+        saved = sys.stdin
+        sys.stdin = io.StringIO('{"noteId":"n1"}')
+        try:
+            code, out, _ = run('call', 'noteById', '-', '--data')
+        finally:
+            sys.stdin = saved
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['note']['title'], 'Hello')
+
     def test_key_read_from_claude_json(self):
         del os.environ['PANO_KEY']
         path = os.path.join(HERE, '.test-claude.json')
