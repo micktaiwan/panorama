@@ -9,6 +9,7 @@ chaining MCP calls. No new API: every command is one or more `tools/call`.
   pano call <tool> ['<json>'|-]    call any tool, print its JSON payload
   pano projects [--all]            one line per project (not done, by default)
   pano tasks [-p P]... [--active]  one line per task (open ones by default)
+  pano task <taskId>...            one or more tasks by id, with tags and notes
   pano notes -p P                  one line per note of a project
   pano note <noteId>               the note's markdown, ready to read
   pano query <collection> [where]  tool_collectionQuery, paged past the 200 cap (JSON unless --fields a,b)
@@ -401,6 +402,30 @@ def cmd_tasks(a):
         print_rows(groups[pid], fields, False)
 
 
+def cmd_task(a):
+    rows = query_all('tasks', where={'_id': {'in': a.taskId}})
+    found = {r.get('_id'): r for r in rows}
+    missing = [t for t in a.taskId if t not in found]
+    if a.fields:
+        print_rows([found[t] for t in a.taskId if t in found], parse_fields(a.fields, None), a.json)
+    elif a.json:
+        json.dump([found[t] for t in a.taskId if t in found], sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write('\n')
+    else:
+        for t in a.taskId:
+            r = found.get(t)
+            if not r:
+                continue
+            print(f"{t}\t{r.get('status') or '-'}\t{r.get('deadline') or '-'}\t{r.get('title') or ''}")
+            print(f"  project={r.get('projectId') or '-'} tags={','.join(r.get('tags') or []) or '-'} "
+                  f"updated={r.get('updatedAt') or '-'}")
+            notes = (r.get('notes') or '').strip()
+            if notes:
+                print('  ' + notes.replace('\n', '\n  '))
+    if missing:
+        raise PanoError(f"Task not found: {', '.join(missing)}")
+
+
 NOTE_FIELDS = ['_id', 'title', 'updatedAt']
 
 
@@ -485,6 +510,12 @@ def build_parser():
     s.add_argument('--fields')
     s.add_argument('--json', action='store_true')
     s.set_defaults(fn=cmd_tasks)
+
+    s = sub.add_parser('task', help='one or more tasks by id: status, deadline, title, project, tags, notes')
+    s.add_argument('taskId', nargs='+')
+    s.add_argument('--json', action='store_true')
+    s.add_argument('--fields')
+    s.set_defaults(fn=cmd_task)
 
     s = sub.add_parser('notes', help='one line per note of a project: id, title, updatedAt')
     s.add_argument('-p', '--project', action='append', required=True)
