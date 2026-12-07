@@ -176,6 +176,7 @@ export const ImportTasks = () => {
             title,
             notes: t.notes,
             deadline,
+            author: 'UI Pano',
             // no task status
           };
           Meteor.call('tasks.insert', doc2, (err2) => {
@@ -195,6 +196,7 @@ export const ImportTasks = () => {
       title,
       notes: t.notes,
       deadline,
+      author: 'UI Pano',
       // no task status
     };
     Meteor.call('tasks.insert', doc, (err) => {

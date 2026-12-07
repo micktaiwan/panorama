@@ -301,7 +301,7 @@ const CreateTaskPane = ({ defaultProjectId = '', isOpen = false }) => {
     if (!title) { notify({ message: 'Please enter a task title', kind: 'error' }); return; }
     if (creatingTask) return;
     setCreatingTask(true);
-    const doc = { title };
+    const doc = { title, author: 'UI Pano' };
     if (newTaskProjectId) doc.projectId = newTaskProjectId;
     if (newTaskDeadline && typeof newTaskDeadline === 'string') {
       const parsed = new Date(newTaskDeadline);

@@ -424,12 +424,13 @@ export const TOOL_DEFINITIONS = [
   {
     type: 'function',
     name: 'tool_createTask',
-    description: `Create a new task. Optionally associate with a project, set status (${TASK_STATUS_LIST}), add notes, deadline, and urgency/importance flags.`,
+    description: `Create a new task. author is required: say which skill, agent or session creates it. Optionally associate with a project, set status (${TASK_STATUS_LIST}), add notes, deadline, and urgency/importance flags.`,
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         title: { type: 'string', description: 'Task title (required)' },
+        author: { type: 'string', description: "Who creates the task (required, free text). Name the skill, scheduled agent or session doing it, e.g. 'skill /emails-filter', 'agent Tâches Pano (job-4fd657ec)', 'Claude Code cto-6b', 'Panorama chat'. 'UI Pano' is reserved for tasks created by hand in the app." },
         projectId: { type: 'string', description: 'Project ID to associate task with (optional)' },
         notes: { type: 'string', description: 'Task notes or description (optional)' },
         status: { type: 'string', enum: TASK_STATUSES, description: 'Task status (default: todo). Workflow: todo -> in_progress -> testing -> done' },
@@ -439,7 +440,7 @@ export const TOOL_DEFINITIONS = [
         tags: { type: 'array', items: { type: 'string' }, description: 'Free-text tags/labels (optional)' },
         assigneeId: { type: 'string', description: 'User id of the person responsible for the task. Must be a member of the project (or the owner when no project). Different from ownership: the task always belongs to the caller, assigneeId marks who is responsible (optional)' }
       },
-      required: ['title']
+      required: ['title', 'author']
     }
   },
   {

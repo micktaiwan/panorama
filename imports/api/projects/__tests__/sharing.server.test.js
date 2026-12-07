@@ -180,7 +180,7 @@ if (Meteor.isServer) {
       it('should allow member to create a task in shared project', async function () {
         const insert = Meteor.server.method_handlers['tasks.insert'];
         const ctx = { userId: memberUserId };
-        const newId = await insert.call(ctx, { title: 'Member task', projectId });
+        const newId = await insert.call(ctx, { title: 'Member task', projectId, author: 'test suite' });
         assert.ok(newId);
         const task = await TasksCollection.findOneAsync(newId);
         assert.strictEqual(task.userId, memberUserId);

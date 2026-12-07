@@ -4,6 +4,7 @@ Run: python3 cli/test_pano.py
 """
 
 import contextlib
+import datetime
 import importlib.machinery
 import importlib.util
 import io
@@ -40,7 +41,13 @@ TASKS = [
 ] + [{'_id': f'z{i:03d}', 'projectId': 'p4', 'title': f'bulk {i:03d}', 'status': 'todo', 'deadline': None, 'userId': ME}
      for i in range(450)]
 NOTE = {'id': 'n1', 'title': 'Hello', 'content': '# Body\n\nline', 'projectId': 'p1', 'updatedAt': '2026-11-01T10:00:00Z'}
-WHERE_FIELDS = {'tasks': {'_id', 'title', 'status', 'deadline', 'projectId', 'isUrgent', 'isImportant'},
+NOTES = [  # in p4, the lowest _id is the oldest note
+    {'_id': 'n1', 'projectId': 'p1', 'title': 'Hello', 'updatedAt': '2026-11-01T10:00:00Z'},
+    {'_id': 'a1', 'projectId': 'p4', 'title': 'Old', 'updatedAt': '2026-01-01T10:00:00Z'},
+    {'_id': 'b1', 'projectId': 'p4', 'title': 'New', 'updatedAt': '2026-12-01T10:00:00Z'},
+]
+WHERE_FIELDS = {'tasks': {'_id', 'title', 'status', 'deadline', 'projectId', 'isUrgent', 'isImportant',
+                          'createdAt', 'updatedAt'},
                 'projects': {'_id', 'name'}, 'notes': {'_id', 'projectId', 'title'}}
 
 
@@ -59,9 +66,15 @@ def match(doc, where):
             raise ValueError(f'Unknown where field "{k}"')
         val = doc.get(k)
         ops = v if isinstance(v, dict) else {'eq': v}
+        for op in ops:
+            if op not in ('eq', 'ne', 'in', 'nin', 'gt', 'gte', 'lt', 'lte'):
+                raise ValueError(f'Unknown where operator(s) on "{k}": {op}. Use eq, ne, lt, lte, '
+                                 'gt, gte, in, nin without a "$" prefix')
         for op, x in ops.items():
             ok = {'eq': lambda: val == x, 'ne': lambda: val != x, 'in': lambda: val in x,
                   'nin': lambda: val not in x, 'gt': lambda: val is not None and val > x,
+                  'gte': lambda: val is not None and val >= x,
+                  'lt': lambda: val is not None and val < x,
                   'lte': lambda: val is not None and val <= x}[op]()
             if not ok:
                 return False
@@ -82,8 +95,7 @@ def tool(name, args):
         coll = args['collection']
         match.collection = coll
         docs = {'tasks': [t for t in TASKS if t['userId'] == ME],  # owner-scoped, like the server
-                'projects': PROJECTS, 'notes': [{'_id': 'n1', 'projectId': 'p1', 'title': 'Hello',
-                                                 'updatedAt': '2026-11-01T10:00:00Z'}]}[coll]
+                'projects': PROJECTS, 'notes': NOTES}[coll]
         docs = [d for d in docs if match(d, args.get('where') or {})]
         if args.get('sort') == {'_id': 1}:
             docs.sort(key=lambda d: d['_id'])
@@ -97,6 +109,11 @@ def tool(name, args):
                  'deadline': t['deadline'], 'isUrgent': bool(t.get('isUrgent')), 'isImportant': False}
                 for t in TASKS if t['projectId'] == args['projectId'] and t.get('status') not in ('done', 'idea')]
         return {'data': {'tasks': rows, 'total': len(rows)}}
+    if name == 'tool_createTask':
+        if not str(args.get('author') or '').strip():
+            return {'error': {'code': 'MISSING_PARAMETER', 'message': 'author is required'}}
+        return {'data': {'taskId': 'new1', 'title': args['title'], 'author': args['author'],
+                         'projectId': args.get('projectId')}}
     if name == 'tool_noteById':
         return {'data': {'note': NOTE if args['noteId'] == 'n1' else None}}
     if name == 'tool_bad':
@@ -165,6 +182,54 @@ class PanoTest(unittest.TestCase):
             else:
                 os.environ[k] = v
 
+    # -- task creation: author is required
+
+    def without_author_env(self):
+        for k in ('PANO_AUTHOR', 'AGENT_JOB_ID'):
+            if k in os.environ:
+                self.addCleanup(os.environ.__setitem__, k, os.environ.pop(k))
+
+    def test_add_requires_author(self):
+        self.without_author_env()
+        code, out, err = run('add', 'Do X')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('author is required', err)
+        self.assertFalse([c for c in Fake.calls if c[0] == 'tool_createTask'])
+
+    def test_add_sends_author_and_resolves_project(self):
+        self.without_author_env()
+        code, out, _ = run('add', 'Do X', '--author', 'skill /coach', '-p', 'Gamma', '--tag', 'a', '--urgent')
+        self.assertEqual(code, 0)
+        self.assertEqual(out, 'new1\tDo X\tauthor=skill /coach\n')
+        name, args = [c for c in Fake.calls if c[0] == 'tool_createTask'][0]
+        self.assertEqual(args, {'title': 'Do X', 'author': 'skill /coach', 'projectId': 'p3',
+                                'tags': ['a'], 'isUrgent': True})
+
+    def test_add_author_defaults_from_env(self):
+        self.without_author_env()
+        os.environ['AGENT_JOB_ID'] = 'job-123'
+        self.addCleanup(os.environ.pop, 'AGENT_JOB_ID', None)
+        code, out, _ = run('add', 'Do X')
+        self.assertEqual((code, out), (0, 'new1\tDo X\tauthor=agent job-123\n'))
+        os.environ['PANO_AUTHOR'] = 'Claude Code cto'
+        self.addCleanup(os.environ.pop, 'PANO_AUTHOR', None)
+        code, out, _ = run('add', 'Do X')
+        self.assertEqual(out, 'new1\tDo X\tauthor=Claude Code cto\n')
+
+    def test_add_refuses_the_ui_author(self):
+        self.without_author_env()
+        code, _, err = run('add', 'Do X', '--author', 'UI Pano')
+        self.assertEqual(code, 2)
+        self.assertIn('reserved', err)
+
+    def test_call_create_task_checks_author(self):
+        self.without_author_env()
+        code, _, err = run('call', 'createTask', '{"title":"Do X"}')
+        self.assertEqual(code, 2)
+        self.assertIn('author is required', err)
+        code, out, _ = run('call', 'createTask', '{"title":"Do X","author":"skill /x"}', '--data')
+        self.assertEqual((code, json.loads(out)['author']), (0, 'skill /x'))
+
     # -- generic layer
 
     def test_tools_one_line_each(self):
@@ -190,6 +255,18 @@ class PanoTest(unittest.TestCase):
         self.assertIn('takes "select", not "fields"', err)
         code, out, _ = run('call', 'noteById', '{"id":"n1"}', '--data')
         self.assertEqual((code, json.loads(out)['note']['id']), (0, 'n1'))
+
+    def test_call_rows_unwraps_the_collection_list(self):
+        code, out, _ = run('call', 'collectionQuery', '{"collection":"tasks"}', '--rows')
+        self.assertEqual(code, 0)
+        rows = json.loads(out)  # a list, not {"data": {"tasks": [...]}}
+        self.assertTrue(isinstance(rows, list) and rows)
+        self.assertIn('b task', [r['title'] for r in rows])
+
+    def test_call_rows_refuses_a_payload_without_one_list(self):
+        code, out, err = run('call', 'noteById', '{"noteId":"n1"}', '--rows')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('--rows', err)
 
     def test_unknown_tool_exits_1_on_stderr(self):
         code, out, err = run('call', 'nope')
@@ -274,6 +351,17 @@ class PanoTest(unittest.TestCase):
         self.assertIn('matches several projects', err)
         self.assertEqual(run('tasks', '-p', 'nothing')[0], 1)
 
+    def test_fields_id_is_an_alias_for_underscore_id(self):
+        # `--fields id` used to render a dash column: every collection keys on `_id`.
+        self.assertEqual(run('tasks', '-p', 'alpha', '--fields', 'id', '--status', 'all')[1].split(),
+                         ['t1', 't2', 't3'])
+
+    def test_unknown_field_is_named_on_stderr(self):
+        code, out, err = run('tasks', '-p', 'alpha', '--fields', 'idd', '--status', 'all')
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 3)  # the dash cells still print
+        self.assertIn('no row carries idd', err)
+
     # -- tasks
 
     def test_open_tasks_include_status_less_and_co_members_tasks(self):
@@ -287,6 +375,15 @@ class PanoTest(unittest.TestCase):
         code, out, err = run('tasks', '-p', 'p2', '--status', 'done')
         self.assertEqual((code, out), (0, ''))
         self.assertIn('Beta shared', err)
+
+    def test_all_is_the_sibling_of_projects_all(self):
+        # `pano projects --all` existed, `pano tasks --all` was an argparse error (exit 2, usage
+        # text on stderr) although `--status all` did the same thing: one flag per word, not two.
+        self.assertEqual(run('tasks', '-p', 'p1', '--all', '--fields', '_id')[1].split(),
+                         ['t1', 't2', 't3'])
+        code, _, err = run('tasks', '-p', 'p1', '--all', '--status', 'todo')
+        self.assertEqual(code, 2)
+        self.assertIn('use either --all or --status', err)
 
     def test_active_group_pages_past_200(self):
         code, out, _ = run('tasks', '--active', '--group')
@@ -306,6 +403,10 @@ class PanoTest(unittest.TestCase):
         self.assertEqual(run('tasks', '--active', '--urgent', '--fields', '_id')[1].split(), ['t3'])
         self.assertEqual(run('tasks', '--active', '--due-before', '2026-12-31', '--fields', '_id')[1].split(), ['t1'])
         self.assertEqual(len(run('tasks', '--active', '--limit', '5')[1].splitlines()), 5)
+
+    def test_search_filters_on_title(self):
+        self.assertEqual(run('tasks', '-p', 'p1', '-s', 'NO STATUS', '--fields', '_id')[1].split(), ['t3'])
+        self.assertEqual(run('tasks', '-p', 'p1', '-s', 'nothing')[1], '')
 
     def test_tasks_json(self):
         rows = json.loads(run('tasks', '-p', 'p1', '--json', '--fields', '_id,title')[1])
@@ -328,6 +429,99 @@ class PanoTest(unittest.TestCase):
         code, _, err = run('query', 'projects', '{"status":"active"}')
         self.assertEqual(code, 1)
         self.assertIn('Unknown where field', err)
+
+    def test_query_search_filters_any_string_field(self):
+        out = run('query', 'tasks', '{"projectId":"p1"}', '-s', 'b task', '--fields', '_id')
+        self.assertEqual(out[1].split(), ['t1'])
+        self.assertEqual(run('query', 'tasks', '{"projectId":"p1"}', '-s', 'zzz')[0], 0)
+
+    def test_unknown_where_operator_hints_the_search_flag(self):
+        code, _, err = run('query', 'tasks', '{"title":{"contains":"Relancer"}}')
+        self.assertEqual(code, 1)
+        self.assertIn('Unknown where operator', err)
+        self.assertIn('-s TERM', err)
+
+    def test_query_bare_date_goes_out_in_both_shapes(self):
+        # `createdAt`/`updatedAt` hold datetimes and the server only turns an operand into a Date
+        # when it carries a time, so a bare date compared as a string against a Date matched
+        # nothing, silently. It now goes out twice: the string leg (right on `deadline`, a plain
+        # YYYY-MM-DD string) and the ISO leg (the whole local day, right on the datetimes).
+        code, _, _ = run('query', 'tasks', '{"createdAt":{"gte":"2026-12-04","lte":"2026-12-05"}}',
+                         '--fields', '_id')
+        self.assertEqual(code, 0)
+        where = [c for c in Fake.calls if c[0] == 'tool_collectionQuery'][0][1]['where']
+        self.assertEqual([leg['or'][0] for leg in where['and']],
+                         [{'createdAt': {'gte': '2026-12-04'}}, {'createdAt': {'lte': '2026-12-05'}}])
+        low = datetime.datetime.fromisoformat(where['and'][0]['or'][1]['createdAt']['gte'])
+        high = datetime.datetime.fromisoformat(where['and'][1]['or'][1]['createdAt']['lte'])
+        self.assertIsNotNone(low.utcoffset())
+        self.assertEqual((low.isoformat()[:10], low.timetz().strftime('%H:%M:%S.%f')),
+                         ('2026-12-04', '00:00:00.000000'))
+        self.assertEqual((high.isoformat()[:10], high.timetz().strftime('%H:%M:%S.%f')),
+                         ('2026-12-05', '23:59:59.999000'))
+
+    def test_bare_date_expansion_leaves_the_other_clauses_alone(self):
+        where = pano.expand_bare_dates({'and': [{'status': {'in': ['todo']}},
+                                                {'deadline': {'lte': '2026-12-20'}, 'title': 'x'}]})
+        self.assertEqual(where['and'][0], {'status': {'in': ['todo']}})
+        self.assertEqual(where['and'][1]['and'][0], {'title': 'x'})
+        self.assertEqual(where['and'][1]['and'][1], {'or': [
+            {'deadline': {'lte': '2026-12-20'}},
+            {'deadline': {'lte': pano.day_iso('2026-12-20', 'lte')}}]})
+        self.assertEqual(pano.expand_bare_dates({'status': 'todo'}), {'status': 'todo'})
+
+    # -- results that were wrong without an error
+
+    def test_query_limit_cuts_after_the_sort(self):
+        # Paging is by _id: cutting at --limit before sorting returned the first ids (t1, t2),
+        # sorted among themselves, instead of the top of the sort.
+        out = run('query', 'tasks', '--fields', '_id,title', '--sort', '{"title":-1}', '--limit', '2')[1]
+        self.assertEqual(out, 't3\tno status\nt4\tmine in shared\n')
+
+    def test_query_sorts_on_a_key_outside_fields(self):
+        # The sort key was not fetched when --fields left it out, so nothing was sorted.
+        code, out, err = run('query', 'tasks', '--fields', '_id', '--sort', '{"title":-1}', '--limit', '2', '--json')
+        self.assertEqual((code, json.loads(out), err), (0, [{'_id': 't3'}, {'_id': 't4'}], ''))
+        code, _, err = run('query', 'tasks', '--sort', '["title"]')
+        self.assertEqual(code, 2)
+        self.assertIn('--sort wants a JSON object', err)
+
+    def test_notes_limit_keeps_the_most_recent(self):
+        self.assertEqual(run('notes', '-p', 'Alphabet', '--limit', '1', '--fields', '_id')[1], 'b1\n')
+        self.assertEqual(run('notes', '-p', 'Alphabet', '--fields', '_id')[1], 'b1\na1\n')
+
+    def test_mixed_statuses_keep_co_members_open_tasks(self):
+        # `--status todo,done` skipped tool_tasksByProject altogether: the co-member's todo (t5)
+        # was dropped, under a note that only spoke of done/idea.
+        code, out, err = run('tasks', '-p', 'p2', '--status', 'todo,done', '--fields', '_id')
+        self.assertEqual((code, out.split()), (0, ['t5']))
+        self.assertIn('Beta shared', err)
+        code, out, err = run('tasks', '-p', 'p2', '--all', '--fields', '_id')
+        self.assertEqual(sorted(out.split()), ['t4', 't5'])
+        self.assertIn('Beta shared', err)
+        # open statuses only: nothing is missing, so no note
+        self.assertEqual(run('tasks', '-p', 'p2', '--fields', '_id')[2], '')
+
+    def test_task_by_id_finds_a_co_members_open_task(self):
+        # `pano tasks -p p2` lists t5, `pano task t5` answered "Task not found".
+        code, out, _ = run('task', 't5')
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith('t5\ttodo\t-\ttheirs in shared\n'), out)
+        # an own task costs no extra call
+        Fake.calls = []
+        self.assertEqual(run('task', 't1')[0], 0)
+        self.assertFalse([c for c in Fake.calls if c[0] == 'tool_tasksByProject'])
+        code, out, err = run('task', 't1', 'nope')
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith('t1\t'))
+        self.assertIn('Task not found: nope', err)
+
+    def test_due_before_rejects_a_malformed_date(self):
+        # Compared as strings, "2026-12-5" let every December deadline through, exit 0.
+        for bad in ('2026-12-5', '2026-13-01', 'tomorrow'):
+            code, out, err = run('tasks', '--active', '--due-before', bad)
+            self.assertEqual((code, out), (2, ''), bad)
+            self.assertIn('YYYY-MM-DD', err)
 
 
 if __name__ == '__main__':

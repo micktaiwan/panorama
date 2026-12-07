@@ -51,18 +51,24 @@ describe('Tool handlers (TDD - nouvelle structure)', function () {
   it('tool_createTask should create task', async function () {
     const title = `Test task from TDD ${Date.now()}`;
     const result = await TOOL_HANDLERS.tool_createTask(
-      { title, status: 'todo' },
+      { title, status: 'todo', author: 'test suite' },
       {}
     );
     const parsed = JSON.parse(result.output);
     assert.ok(parsed.taskId, 'Should return taskId');
     assert.strictEqual(parsed.title, title, 'Should return task title');
+    assert.strictEqual(parsed.author, 'test suite', 'Should return task author');
+  });
+
+  it('tool_createTask should refuse a task without author', async function () {
+    const result = await TOOL_HANDLERS.tool_createTask({ title: `No author ${Date.now()}` }, {});
+    assert.ok(/author is required/.test(result.output), 'Should reject a missing author');
   });
 
   it('tool_updateTask should update task', async function () {
     // Create task first
     const createResult = await TOOL_HANDLERS.tool_createTask(
-      { title: `Task to update ${Date.now()}` },
+      { title: `Task to update ${Date.now()}`, author: 'test suite' },
       {}
     );
     const { taskId } = JSON.parse(createResult.output);
@@ -79,7 +85,7 @@ describe('Tool handlers (TDD - nouvelle structure)', function () {
 
   it('tool_updateTask appendNotes should append without replacing existing notes', async function () {
     const createResult = await TOOL_HANDLERS.tool_createTask(
-      { title: `Task to append ${Date.now()}`, notes: 'first section' },
+      { title: `Task to append ${Date.now()}`, notes: 'first section', author: 'test suite' },
       {}
     );
     const { taskId } = JSON.parse(createResult.output);

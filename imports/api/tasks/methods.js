@@ -61,6 +61,12 @@ Meteor.methods({
     ensureLoggedIn(this.userId);
     const now = new Date();
     const sanitized = sanitizeTaskDoc(doc);
+    // Who created the task: 'UI Pano' from the app, the skill / agent / session name otherwise.
+    // Required so the task backlog can be traced back to what fills it.
+    if (typeof sanitized.author !== 'string' || !sanitized.author.trim()) {
+      throw new Meteor.Error('author-required', "author is required: 'UI Pano' from the app, else the skill, agent or session creating the task");
+    }
+    sanitized.author = sanitized.author.trim();
     // Verify membership of the target project
     if (sanitized.projectId) {
       await ensureProjectAccess(sanitized.projectId, this.userId);

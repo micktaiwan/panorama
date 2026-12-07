@@ -162,7 +162,7 @@ export default function UserLog() {
     let created = 0; let failed = 0;
 
     const callInsert = (fields) => new Promise((resolve) => {
-      Meteor.call('tasks.insert', fields, (err) => {
+      Meteor.call('tasks.insert', { ...fields, author: 'UI Pano' }, (err) => {
         if (err) failed += 1; else created += 1;
         resolve();
       });
@@ -257,7 +257,7 @@ export default function UserLog() {
   }, []);
 
   const createSingleTask = useCallback((task, windowHours) => {
-    const fields = { title: task.title, notes: task.notes || '', projectId: task.projectId || null };
+    const fields = { title: task.title, notes: task.notes || '', projectId: task.projectId || null, author: 'UI Pano' };
     if (task.deadline) fields.deadline = task.deadline;
     if (Array.isArray(task?.sourceLogIds) && task.sourceLogIds.length > 0) {
       fields.source = { kind: 'userLog', logEntryIds: task.sourceLogIds, windowHours };

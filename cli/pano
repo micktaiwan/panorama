@@ -9,12 +9,28 @@ chaining MCP calls. No new API: every command is one or more `tools/call`.
   pano call <tool> ['<json>'|-]    call any tool, print its JSON payload
      A JSON arg with a quote inside it — an apostrophe in French text, say — closes
      the shell's single-quoting early: pass it on stdin instead, `pano call <tool> - < args.json`.
+     --rows prints only the single list the payload carries: tool_collectionQuery and the
+     other list tools answer {"data":{"tasks":[…]}, "summary":…}, so a script doing
+     `for t in d["data"]` iterates over the envelope's keys. --rows gives the rows, [] included.
   pano projects [--all]            one line per project (not done, by default)
-  pano tasks [-p P]... [--active]  one line per task (open ones by default)
-  pano task <taskId>...            one or more tasks by id, with tags and notes
+  pano tasks [-p P]... [--active]  one line per task (open ones by default; --all keeps done too)
+     -s TERM keeps the tasks whose title holds TERM (case-insensitive): the where DSL has
+     eq ne lt lte gt gte in nin only, no `contains`. The notes hold the rest of the text:
+     `pano query tasks '<where>' -s TERM --fields id,title` searches them too.
+  pano task <taskId>...            one or more tasks by id, with author, tags and notes
+     A co-member's task of a shared project is found while it is open (not done, not idea).
+  pano add <title> --author A      create a task (-p P, --notes, --deadline, --tag, --urgent, --important)
+     author is required on every task creation (also `pano call tool_createTask`): the skill,
+     agent or session creating it. Default: $PANO_AUTHOR, else `agent <$AGENT_JOB_ID>` in a
+     scheduled MacTools run. 'UI Pano' is reserved for tasks created by hand in the app.
   pano notes -p P                  one line per note of a project
   pano note <noteId>               the note's markdown, ready to read
   pano query <collection> [where]  tool_collectionQuery, paged past the 200 cap (JSON unless --fields a,b)
+     -s TERM keeps the rows with any string field holding TERM (rows are fetched whole, then filtered).
+     --sort orders every matching row before --limit cuts, on keys --fields need not list.
+     A bare date ("2026-12-04") on a date field means that whole local day: it goes out under both
+     shapes the fields are stored in, a "YYYY-MM-DD" string and an ISO instant. A bare date alone
+     matched nothing on `createdAt`/`updatedAt`, which hold datetimes (silently: exit 0, no rows).
 
 Output: compact tab-separated lines by default (except `query`, which prints JSON unless --fields is given); --json prints the JSON payload (no-op on `call`/`schema`, which always do);
 --fields a,b,c picks the columns. Errors go to stderr with a non-zero exit code:
@@ -23,11 +39,15 @@ Output: compact tab-separated lines by default (except `query`, which prints JSO
 
 Config: PANO_URL (default http://localhost:4000/mcp) and PANO_KEY (default: the
 Authorization header of mcpServers.panorama in ~/.claude.json, read at runtime).
+PANO_AUTHOR: default author of the tasks this shell creates.
 """
 
 import argparse
+import datetime
+import difflib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -144,35 +164,105 @@ def data_of(payload):
     return payload.get('data', payload) if isinstance(payload, dict) else payload
 
 
+def rows_of(payload):
+    """The one list of objects a payload carries: `data.tasks`, `data.<collection>`, ..."""
+    data = data_of(payload)
+    if isinstance(data, list):
+        return data
+    keys = [k for k, v in data.items() if isinstance(v, list)] if isinstance(data, dict) else []
+    if len(keys) == 1:
+        return data[keys[0]]
+    raise PanoError('--rows: the payload holds no single list of rows'
+                    + (f' (it has {", ".join(keys)})' if keys else '') + '; print the raw payload instead',
+                    EXIT_USAGE)
+
+
 def list_tools():
     return (rpc('tools/list', {}) or {}).get('tools', [])
 
 
+# A bare date ('2026-12-04') on a date field used to match nothing when the field holds a datetime:
+# the server converts an operand to a Date only when it carries a time (`convertDateValue` wants
+# `YYYY-MM-DDT…`), so the bare date went out as a string and compared against a Date with nothing to
+# compare. `deadline` is stored as a plain `YYYY-MM-DD` string, where the bare date was right all
+# along. So each bare date goes out under both shapes, as an `or` — the same `$or` the server builds
+# for its own deadline selectors — and the day it covers is the whole local one.
+DATE_ONLY = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+DAY_EDGE = {'lt': 'start', 'gte': 'start', 'gt': 'end', 'lte': 'end'}
+
+
+def day_iso(day, op):
+    """The instant a bare date means on a datetime field: the start or the end of its local day."""
+    edge = datetime.time.min if DAY_EDGE[op] == 'start' else datetime.time(23, 59, 59, 999000)
+    return datetime.datetime.combine(datetime.date.fromisoformat(day),
+                                     edge).astimezone().isoformat(timespec='milliseconds')
+
+
+def expand_bare_dates(where):
+    """Send every bare date of a where under both shapes a date field can be stored in."""
+    if not isinstance(where, dict):
+        return where
+    plain, extra = {}, []
+    for key, value in where.items():
+        if key in ('and', 'or') and isinstance(value, list):
+            plain[key] = [expand_bare_dates(node) for node in value]
+        elif not isinstance(value, dict):
+            plain[key] = value
+        else:
+            for op, operand in value.items():
+                if op in DAY_EDGE and isinstance(operand, str) and DATE_ONLY.match(operand):
+                    extra.append({'or': [{key: {op: operand}}, {key: {op: day_iso(operand, op)}}]})
+                else:
+                    plain.setdefault(key, {})[op] = operand
+    if not extra:
+        return plain
+    return {'and': [plain, *extra]} if plain else {'and': extra}
+
+
 def query_all(collection, where=None, select=None, sort=None, limit=None):
-    """tool_collectionQuery paged by _id (keyset), so results are not cut at 200."""
+    """tool_collectionQuery paged by _id (keyset), so results are not cut at 200.
+
+    Paging forces _id order, so the caller's sort is applied here, over every matching row:
+    with a sort, `limit` cuts after sorting (the first N by _id are not the first N of the sort)
+    and the sort keys are fetched even when `select` leaves them out."""
+    where = expand_bare_dates(where)
+    sort = sort or None
+    page_limit = None if sort else limit
     out, last_id = [], None
     while True:
         page_where = dict(where or {})
         if last_id:
             page_where = {'and': [page_where, {'_id': {'gt': last_id}}]} if where else {'_id': {'gt': last_id}}
-        want = PAGE if limit is None else min(PAGE, limit - len(out))
+        want = PAGE if page_limit is None else min(PAGE, page_limit - len(out))
         args = {'collection': collection, 'limit': want, 'sort': {'_id': 1}}
         if page_where:
             args['where'] = page_where
         if select:
-            args['select'] = sorted(set(select) | {'_id'})
+            args['select'] = sorted(set(select) | set(sort or ()) | {'_id'})
         docs = data_of(call('tool_collectionQuery', args)).get(collection, [])
         out.extend(docs)
-        if len(docs) < want or (limit is not None and len(out) >= limit):
+        if len(docs) < want or (page_limit is not None and len(out) >= page_limit):
             break
         last_id = docs[-1]['_id']
     if sort:
-        # Paging forces _id order, so the caller's sort is applied here (missing values last).
+        # Missing values last, whatever the direction.
         for key, direction in reversed(list(sort.items())):
             present = [d for d in out if d.get(key) is not None]
             missing = [d for d in out if d.get(key) is None]
-            present.sort(key=lambda d: d[key], reverse=direction < 0)
+            if out and not present:
+                print(f'pano: note: no row carries the sort key "{key}": that key orders nothing',
+                      file=sys.stderr)
+            try:
+                present.sort(key=lambda d: d[key], reverse=direction < 0)
+            except TypeError:  # mixed types under one key
+                present.sort(key=lambda d: str(d[key]), reverse=direction < 0)
             out = present + missing
+        if limit is not None:
+            out = out[:limit]
+        if select:
+            for key in set(sort) - set(select) - {'_id'}:
+                for d in out:
+                    d.pop(key, None)
     return out
 
 
@@ -196,12 +286,25 @@ def print_rows(rows, fields, as_json):
         json.dump(rows, sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write('\n')
         return
+    if rows:
+        known = set()
+        for r in rows:
+            known.update(r.keys())
+        unknown = [f for f in fields if f not in known]
+        if unknown:
+            print(f"pano: note: no row carries {', '.join(unknown)}; rows have "
+                  f"{', '.join(sorted(known))} (the id field is `_id`, not `id`)",
+                  file=sys.stderr)
     for r in rows:
         print('\t'.join(cell(r.get(f)) for f in fields))
 
 
 def parse_fields(value, default):
-    return [f.strip() for f in value.split(',') if f.strip()] if value else default
+    """Comma list of columns; `id` is accepted for `_id` (every collection keys on `_id`)."""
+    if not value:
+        return default
+    return ['_id' if f == 'id' else f
+            for f in (x.strip() for x in value.split(',')) if f]
 
 
 def parse_json_arg(text, what):
@@ -247,6 +350,24 @@ def resolve_projects(refs):
 
 # ---------------------------------------------------------------- commands
 
+UI_AUTHOR = 'UI Pano'
+
+
+def require_author(explicit):
+    """The author of a task to create: explicit, else $PANO_AUTHOR, else the scheduled job."""
+    author = (explicit or os.environ.get('PANO_AUTHOR') or '').strip()
+    if not author and os.environ.get('AGENT_JOB_ID'):
+        author = f"agent {os.environ['AGENT_JOB_ID']}"
+    if not author:
+        raise PanoError("author is required to create a task: pass --author (or \"author\" in the "
+                        "JSON) naming the skill, agent or session creating it, e.g. 'skill /emails-filter', "
+                        "or set PANO_AUTHOR. 'UI Pano' is reserved for tasks created by hand in the app.",
+                        EXIT_USAGE)
+    if author == UI_AUTHOR:
+        raise PanoError(f"'{UI_AUTHOR}' is reserved for tasks created by hand in the app: name the "
+                        "skill, agent or session creating this one", EXIT_USAGE)
+    return author
+
 def cmd_tools(a):
     tools = list_tools()
     if a.json:
@@ -259,14 +380,36 @@ def cmd_tools(a):
         print(f"{t['name']}\t{params}\t{desc[:120]}")
 
 
+def suggest(name, names):
+    """One-line hint for an unknown tool name: the case-insensitive match, else close names."""
+    hit = {n.lower(): n for n in names}.get(name.lower())
+    if hit:
+        return f' Tool names are case-sensitive: did you mean {hit}?'
+    near = difflib.get_close_matches(name, names, n=3, cutoff=0.5)
+    return f' Did you mean: {", ".join(near)}?' if near else ' See `pano tools`.'
+
+
+def resolve_tool_name(name):
+    """Return the server's exact spelling of `name` (case-insensitive), else raise with a hint."""
+    names = [t['name'] for t in list_tools()]
+    if name in names:
+        return name
+    hit = {n.lower(): n for n in names}.get(name.lower())
+    if hit:
+        print(f'pano: note: tool names are case-sensitive: calling {hit}, not {name}', file=sys.stderr)
+        return hit
+    raise PanoError(f'Unknown tool: {name}.{suggest(name, names)}')
+
+
 def cmd_schema(a):
     name = a.tool if a.tool.startswith('tool_') else f'tool_{a.tool}'
-    for t in list_tools():
+    tools = list_tools()
+    for t in tools:
         if t['name'] == name:
             json.dump(t, sys.stdout, ensure_ascii=False, indent=1)
             sys.stdout.write('\n')
             return
-    raise PanoError(f'Unknown tool: {name}')
+    raise PanoError(f'Unknown tool: {name}.{suggest(name, [t["name"] for t in tools])}')
 
 
 # Argument names callers keep guessing, mapped to the tool's real ones. pano's own commands
@@ -291,7 +434,20 @@ def apply_aliases(name, args):
 def cmd_call(a):
     name = a.tool if a.tool.startswith('tool_') else f'tool_{a.tool}'
     args = apply_aliases(name, parse_json_arg(a.args, 'arguments') if a.args else {})
-    payload = call(name, args)
+    if name.lower() == 'tool_createtask' and not str(args.get('author') or '').strip():
+        args['author'] = require_author(None)
+    try:
+        payload = call(name, args)
+    except PanoError as e:
+        # The server matches tool names exactly (`tool_updateTask`, not `tool_updatetask`).
+        if 'Unknown tool' not in str(e):
+            raise
+        name = resolve_tool_name(name)
+        payload = call(name, apply_aliases(name, args))
+    if a.rows:
+        json.dump(rows_of(payload), sys.stdout, ensure_ascii=False, indent=None if a.compact else 1)
+        sys.stdout.write('\n')
+        return
     out = data_of(payload) if a.data else payload
     json.dump(out, sys.stdout, ensure_ascii=False, indent=None if a.compact else 1)
     sys.stdout.write('\n')
@@ -313,10 +469,15 @@ def cmd_projects(a):
 BY_PROJECT_STATUSES = {'todo', 'in_progress', 'testing', 'cancelled'}
 
 
-def shared_tasks(projects):
-    """Tasks of shared projects via tool_tasksByProject, which sees every member's tasks."""
+def is_shared(project):
+    return len(project.get('memberIds') or []) > 1
+
+
+def shared_tasks(projects, compact=True):
+    """Tasks of shared projects via tool_tasksByProject, which sees every member's tasks.
+    compact leaves the notes out."""
     def one(p):
-        tasks = data_of(call('tool_tasksByProject', {'projectId': p['_id'], 'compact': True})).get('tasks', [])
+        tasks = data_of(call('tool_tasksByProject', {'projectId': p['_id'], 'compact': compact})).get('tasks', [])
         return [{'_id': t.pop('id'), **t} for t in tasks]
     with ThreadPoolExecutor(max_workers=4) as pool:
         return [t for chunk in pool.map(one, projects) for t in chunk]
@@ -341,6 +502,8 @@ def tasks_by_query(projects, statuses, fields, raw):
 def keep_task(t, statuses, a):
     if statuses and (t.get('status') or 'todo') not in statuses:
         return False
+    if a.search and a.search.casefold() not in (t.get('title') or '').casefold():
+        return False
     if a.due_before and not (t.get('deadline') and t['deadline'][:len(a.due_before)] <= a.due_before):
         return False
     if a.important and not t.get('isImportant'):
@@ -357,23 +520,40 @@ def cmd_tasks(a):
     fields = parse_fields(a.fields, TASK_FIELDS)
     if a.project and a.active:
         raise PanoError('use either -p or --active', EXIT_USAGE)
+    if a.due_before:
+        # Deadlines are compared as strings: "2026-12-5" sorts after every day of December.
+        try:
+            if not DATE_ONLY.match(a.due_before):
+                raise ValueError
+            datetime.date.fromisoformat(a.due_before)
+        except ValueError:
+            raise PanoError(f'--due-before wants a date as YYYY-MM-DD, got "{a.due_before}"', EXIT_USAGE)
     if a.active:
         projects = fetch_projects()
     elif a.project:
         projects = resolve_projects(a.project)
     else:
         projects = None  # all tasks of the user
-    statuses = OPEN_STATUSES if a.status is None else (
-        None if a.status == 'all' else [s.strip() for s in a.status.split(',') if s.strip()])
+    if a.all and a.status:
+        raise PanoError('use either --all or --status', EXIT_USAGE)
+    if a.all:
+        statuses = None
+    elif a.status is None:
+        statuses = OPEN_STATUSES
+    else:
+        statuses = (None if a.status == 'all'
+                    else [s.strip() for s in a.status.split(',') if s.strip()])
     if projects is not None and not projects:
         print_rows([], fields, a.json)
         return
     tasks = tasks_by_query(projects, statuses, fields, raw=a.json and not a.fields)
-    shared = [p for p in (projects or []) if len(p.get('memberIds') or []) > 1]
-    if shared and statuses and set(statuses) <= BY_PROJECT_STATUSES:
+    shared = [p for p in (projects or []) if is_shared(p)]
+    # Co-members' tasks are fetched as soon as one asked status can hold them (keep_task drops
+    # the others); the note covers the statuses tool_tasksByProject never returns.
+    if shared and (statuses is None or set(statuses) & BY_PROJECT_STATUSES):
         seen = {t['_id'] for t in tasks}
         tasks += [t for t in shared_tasks(shared) if t['_id'] not in seen]
-    elif shared:
+    if shared and (statuses is None or set(statuses) - BY_PROJECT_STATUSES):
         names = ', '.join(p['name'] for p in shared[:5]) + ('...' if len(shared) > 5 else '')
         print(f"pano: note: for statuses done/idea, shared projects ({names}) list only "
               f"the tasks you created", file=sys.stderr)
@@ -408,6 +588,14 @@ def cmd_task(a):
     rows = query_all('tasks', where={'_id': {'in': a.taskId}})
     found = {r.get('_id'): r for r in rows}
     missing = [t for t in a.taskId if t not in found]
+    if missing:
+        # tool_collectionQuery only sees the tasks the key's user created: a co-member's task,
+        # which `pano tasks -p <shared project>` lists, is looked up in the shared projects
+        # (open tasks only, and without tags or dates: tool_tasksByProject has none).
+        for t in shared_tasks([p for p in fetch_projects(include_all=True) if is_shared(p)], compact=False):
+            if t['_id'] in missing:
+                found[t['_id']] = t
+        missing = [t for t in a.taskId if t not in found]
     if a.fields:
         print_rows([found[t] for t in a.taskId if t in found], parse_fields(a.fields, None), a.json)
     elif a.json:
@@ -420,12 +608,39 @@ def cmd_task(a):
                 continue
             print(f"{t}\t{r.get('status') or '-'}\t{r.get('deadline') or '-'}\t{r.get('title') or ''}")
             print(f"  project={r.get('projectId') or '-'} tags={','.join(r.get('tags') or []) or '-'} "
+                  f"author={r.get('author') or '-'} created={r.get('createdAt') or '-'} "
                   f"updated={r.get('updatedAt') or '-'}")
             notes = (r.get('notes') or '').strip()
             if notes:
                 print('  ' + notes.replace('\n', '\n  '))
     if missing:
-        raise PanoError(f"Task not found: {', '.join(missing)}")
+        raise PanoError(f"Task not found: {', '.join(missing)} (looked in your own tasks and in the "
+                        "open tasks of shared projects)")
+
+
+def cmd_add(a):
+    args = {'title': a.title.strip(), 'author': require_author(a.author)}
+    if not args['title']:
+        raise PanoError('title is empty', EXIT_USAGE)
+    if a.project:
+        args['projectId'] = resolve_projects([a.project])[0]['_id']
+    if a.notes is not None:
+        args['notes'] = sys.stdin.read() if a.notes == '-' else a.notes
+    for key in ('deadline', 'status'):
+        if getattr(a, key):
+            args[key] = getattr(a, key)
+    if a.tag:
+        args['tags'] = a.tag
+    if a.urgent:
+        args['isUrgent'] = True
+    if a.important:
+        args['isImportant'] = True
+    out = data_of(call('tool_createTask', args))
+    if a.json:
+        json.dump(out, sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write('\n')
+    else:
+        print(f"{out.get('taskId')}\t{out.get('title')}\tauthor={out.get('author') or args['author']}")
 
 
 NOTE_FIELDS = ['_id', 'title', 'updatedAt']
@@ -436,8 +651,8 @@ def cmd_notes(a):
     projects = resolve_projects(a.project)
     where = {'projectId': {'in': [p['_id'] for p in projects]}}
     select = None if a.json and not a.fields else sorted(set(fields) | {'updatedAt'})
-    notes = query_all('notes', where=where, select=select, limit=a.limit)
-    notes.sort(key=lambda n: n.get('updatedAt') or '', reverse=True)
+    # Sorted inside query_all, so --limit keeps the most recent notes, not the first ids.
+    notes = query_all('notes', where=where, select=select, sort={'updatedAt': -1}, limit=a.limit)
     print_rows(notes, fields, a.json)
 
 
@@ -461,8 +676,18 @@ def cmd_note(a):
 def cmd_query(a):
     where = parse_json_arg(a.where, 'where') if a.where else None
     sort = parse_json_arg(a.sort, 'sort') if a.sort else None
+    if sort is not None and not isinstance(sort, dict):
+        raise PanoError('--sort wants a JSON object, e.g. {"updatedAt":-1}', EXIT_USAGE)
     fields = parse_fields(a.fields, None)
-    rows = query_all(a.collection, where=where, select=fields, sort=sort, limit=a.limit)
+    # --search matches client-side (the where DSL has no contains), so it fetches whole rows and
+    # applies after paging: a server-side select/limit would narrow what it can look at.
+    rows = query_all(a.collection, where=where, select=None if a.search else fields,
+                     sort=sort, limit=None if a.search else a.limit)
+    if a.search:
+        needle = a.search.casefold()
+        rows = [r for r in rows if any(isinstance(v, str) and needle in v.casefold() for v in r.values())]
+        if a.limit is not None:
+            rows = rows[:a.limit]
     if a.json or not fields:
         json.dump(rows, sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write('\n')
@@ -490,13 +715,15 @@ def build_parser():
     s.add_argument('tool', help='tool name, with or without the tool_ prefix')
     s.add_argument('args', nargs='?')
     s.add_argument('--data', action='store_true', help='print only the data part of the payload')
+    s.add_argument('--rows', action='store_true',
+                   help='print the single list the payload carries (data.tasks, ...), not the envelope')
     s.add_argument('--compact', action='store_true', help='single-line JSON')
     s.add_argument('--json', action='store_true', help='no-op: call always prints JSON')
     s.set_defaults(fn=cmd_call)
 
     s = sub.add_parser('projects', help='one line per project: id, name, status, targetDate')
     s.add_argument('--all', action='store_true', help="include projects whose status is 'done'")
-    s.add_argument('--fields')
+    s.add_argument('--fields', help="columns, comma list ('id' means '_id')")
     s.add_argument('--json', action='store_true')
     s.set_defaults(fn=cmd_projects)
 
@@ -504,25 +731,45 @@ def build_parser():
     s.add_argument('-p', '--project', action='append', help='project id or name (repeatable)')
     s.add_argument('--active', action='store_true', help="tasks of every project not 'done'")
     s.add_argument('--status', help=f"comma list, or 'all' (default: {','.join(OPEN_STATUSES)})")
-    s.add_argument('--due-before', help='ISO date: deadline <= this')
+    s.add_argument('--all', action='store_true',
+                   help="every status, done and cancelled included: same as --status all")
+    s.add_argument('--due-before', help='YYYY-MM-DD: deadline <= this')
+    s.add_argument('-s', '--search', help="title substring, case-insensitive (notes too: pano query "
+                                         "tasks '<where>' -s TERM; the DSL has no `contains`)")
     s.add_argument('--important', action='store_true')
     s.add_argument('--urgent', action='store_true')
     s.add_argument('--group', action='store_true', help='group by project')
     s.add_argument('--limit', type=int)
-    s.add_argument('--fields')
-    s.add_argument('--json', action='store_true')
+    s.add_argument('--fields', help="columns, comma list ('id' means '_id')")
+    s.add_argument('--json', action='store_true',
+                   help="a bare JSON array of task objects (keys: _id, title, status, deadline, "
+                        "projectId, ...), never a {\"data\": ...} envelope")
     s.set_defaults(fn=cmd_tasks)
 
     s = sub.add_parser('task', help='one or more tasks by id: status, deadline, title, project, tags, notes')
     s.add_argument('taskId', nargs='+')
     s.add_argument('--json', action='store_true')
-    s.add_argument('--fields')
+    s.add_argument('--fields', help="columns, comma list ('id' means '_id')")
     s.set_defaults(fn=cmd_task)
+
+    s = sub.add_parser('add', help='create a task; --author required (or $PANO_AUTHOR)')
+    s.add_argument('title')
+    s.add_argument('--author', help="skill, agent or session creating the task (default: $PANO_AUTHOR, "
+                                    "else 'agent <$AGENT_JOB_ID>')")
+    s.add_argument('-p', '--project', help='project id or name')
+    s.add_argument('--notes', help='notes, or - to read them from stdin')
+    s.add_argument('--deadline', help='ISO date')
+    s.add_argument('--status', help='todo (default), in_progress, testing, done, idea...')
+    s.add_argument('--tag', action='append', help='repeatable')
+    s.add_argument('--urgent', action='store_true')
+    s.add_argument('--important', action='store_true')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_add)
 
     s = sub.add_parser('notes', help='one line per note of a project: id, title, updatedAt')
     s.add_argument('-p', '--project', action='append', required=True)
     s.add_argument('--limit', type=int)
-    s.add_argument('--fields')
+    s.add_argument('--fields', help="columns, comma list ('id' means '_id')")
     s.add_argument('--json', action='store_true')
     s.set_defaults(fn=cmd_notes)
 
@@ -536,6 +783,8 @@ def build_parser():
     s.add_argument('collection')
     s.add_argument('where', nargs='?', help='where DSL as JSON, or - for stdin; operators: eq ne lt lte gt gte in nin (no regex, no $ prefix)')
     s.add_argument('--fields', help='select, comma list (enables compact lines)')
+    s.add_argument('-s', '--search', help='any string field holding this substring: rows are fetched '
+                                         'whole, then filtered (the where DSL has no `contains`)')
     s.add_argument('--sort', help='JSON, e.g. {"updatedAt":-1}')
     s.add_argument('--limit', type=int)
     s.add_argument('--json', action='store_true')
@@ -561,6 +810,11 @@ def main(argv=None):
         args.fn(args)
     except PanoError as e:
         print(f'pano: {e}', file=sys.stderr)
+        if 'Unknown where operator' in str(e):
+            # The DSL has no substring operator, and `contains` is the intuitive guess.
+            print("pano: note: no substring operator in the where DSL — `pano tasks -s TERM` "
+                  "(title) or `pano query <collection> '<where>' -s TERM --fields id,title` "
+                  "(any field, notes included) filters client-side", file=sys.stderr)
         return e.code
     except BrokenPipeError:
         sys.stderr.close()

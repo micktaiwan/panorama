@@ -281,13 +281,13 @@ export const TOOL_HANDLERS = {
     // Project membership already checked by validateProjectId — return every
     // task in the project, whichever member created it (matches the web view).
     const selector = { ...buildByProjectSelector(validation.id), ...NOT_DELETED };
-    const fields = { fields: { title: 1, projectId: 1, status: 1, deadline: 1, isUrgent: 1, isImportant: 1, notes: 1 } };
+    const fields = { fields: { title: 1, projectId: 1, status: 1, deadline: 1, isUrgent: 1, isImportant: 1, notes: 1, author: 1 } };
     const tasks = await TasksCollection.find(selector, fields).fetchAsync();
     // Include IDs for MCP clients to chain tool calls
     const compact = args?.compact === true;
     const limit = Number.isInteger(args?.limit) && args.limit > 0 ? args.limit : null;
     const all = (tasks || []).map(t => {
-      const row = { id: t._id, projectId: t.projectId, title: clampText(t.title || ''), status: t.status || 'todo', deadline: t.deadline || null, isUrgent: !!t.isUrgent, isImportant: !!t.isImportant };
+      const row = { id: t._id, projectId: t.projectId, title: clampText(t.title || ''), status: t.status || 'todo', deadline: t.deadline || null, isUrgent: !!t.isUrgent, isImportant: !!t.isImportant, author: t.author || null };
       if (!compact) row.notes = t.notes || '';
       return row;
     });
@@ -306,13 +306,13 @@ export const TOOL_HANDLERS = {
     const { TasksCollection, NOT_DELETED } = await import('/imports/api/tasks/collections');
     const userId = getMCPUserId();
     const selector = { ...buildFilterSelector(args || {}), userId, ...NOT_DELETED };
-    const fields = { fields: { title: 1, projectId: 1, status: 1, deadline: 1, isUrgent: 1, isImportant: 1, notes: 1, tags: 1 } };
+    const fields = { fields: { title: 1, projectId: 1, status: 1, deadline: 1, isUrgent: 1, isImportant: 1, notes: 1, author: 1, tags: 1 } };
     const tasks = await TasksCollection.find(selector, fields).fetchAsync();
     // Include IDs for MCP clients to chain tool calls
     const compact = args?.compact === true;
     const limit = Number.isInteger(args?.limit) && args.limit > 0 ? args.limit : null;
     const all = (tasks || []).map(t => {
-      const row = { id: t._id, projectId: t.projectId || null, tags: Array.isArray(t.tags) ? t.tags : [], title: clampText(t.title || ''), status: t.status || 'todo', deadline: t.deadline || null, isUrgent: !!t.isUrgent, isImportant: !!t.isImportant };
+      const row = { id: t._id, projectId: t.projectId || null, tags: Array.isArray(t.tags) ? t.tags : [], title: clampText(t.title || ''), status: t.status || 'todo', deadline: t.deadline || null, isUrgent: !!t.isUrgent, isImportant: !!t.isImportant, author: t.author || null };
       if (!compact) row.notes = t.notes || '';
       return row;
     });
@@ -1435,9 +1435,17 @@ export const TOOL_HANDLERS = {
         suggestion: 'Provide title parameter'
       });
     }
+    const author = String(args?.author || '').trim();
+    if (!author) {
+      return buildErrorResponse('author is required', 'tool_createTask', {
+        code: 'MISSING_PARAMETER',
+        suggestion: "Provide author: the skill, scheduled agent or session creating the task (e.g. 'skill /emails-filter', 'agent Tâches Pano (job-4fd657ec)'). 'UI Pano' is for tasks created by hand in the app."
+      });
+    }
 
     const doc = {
       title,
+      author,
       status: args?.status || 'todo'
     };
 
@@ -1473,7 +1481,7 @@ export const TOOL_HANDLERS = {
     const mcpUserId = getMCPUserId();
     const taskId = await callMethodAs('tasks.insert', mcpUserId, doc);
 
-    const result = { taskId, title, projectId: doc.projectId || null };
+    const result = { taskId, title, author, projectId: doc.projectId || null };
     if (memory) {
       memory.ids = memory.ids || {};
       memory.ids.taskId = taskId;

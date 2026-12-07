@@ -203,7 +203,7 @@ export const evaluateStopWhen = (have, memory) => {
 
 // Generic registry: allowed fields per collection for read-only queries
 export const FIELD_ALLOWLIST = {
-  tasks: ['_id', 'title', 'status', 'deadline', 'projectId', 'isUrgent', 'isImportant', 'tags', 'createdAt', 'updatedAt', 'notes', 'source'],
+  tasks: ['_id', 'title', 'status', 'deadline', 'projectId', 'isUrgent', 'isImportant', 'tags', 'createdAt', 'updatedAt', 'notes', 'source', 'author'],
   projects: ['_id', 'name', 'description', 'createdAt', 'updatedAt'],
   notes: ['_id', 'projectId', 'title', 'content', 'createdAt', 'updatedAt', 'claudeProjectId'],
   noteSessions: ['_id', 'projectId', 'name', 'createdAt', 'updatedAt'],
