@@ -24,6 +24,24 @@ describe('Tool helpers (TDD - nouvelle structure)', function () {
     assert.strictEqual(sel.$or.length, 2, 'Should have 2 branches (Date and string)');
   });
 
+  it('buildFilterSelector should search title and notes with q, escaped', function () {
+    const sel = buildFilterSelector({ q: 'a.b' });
+    assert.strictEqual(sel.$or.length, 2);
+    assert.strictEqual(sel.$or[0].title.$regex, 'a\\.b');
+    assert.strictEqual(sel.$or[1].notes.$options, 'i');
+  });
+
+  it('buildFilterSelector should keep both dueBefore and q with $and', function () {
+    const sel = buildFilterSelector({ q: 'x', dueBefore: '2026-12-31' });
+    assert.strictEqual(sel.$or, undefined);
+    assert.strictEqual(sel.$and.length, 2);
+  });
+
+  it('buildFilterSelector should read by ids', function () {
+    const sel = buildFilterSelector({ ids: ['a', ' b ', ''] });
+    assert.deepStrictEqual(sel._id, { $in: ['a', 'b'] });
+  });
+
   it('buildFilterSelector should return empty selector for no filters', function () {
     const sel = buildFilterSelector({});
     // Empty object except possibly $or if dueBefore was null

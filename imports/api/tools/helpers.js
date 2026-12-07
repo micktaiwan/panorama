@@ -81,6 +81,21 @@ export const buildFilterSelector = (filters = {}) => {
       ];
     }
   }
+  const ids = (Array.isArray(filters.ids) ? filters.ids : (typeof filters.ids === 'string' ? [filters.ids] : []))
+    .map(id => String(id).trim()).filter(Boolean);
+  if (ids.length) sel._id = { $in: ids };
+  const q = typeof filters.q === 'string' ? filters.q.trim() : '';
+  if (q) {
+    const rx = { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+    const textClause = { $or: [{ title: rx }, { notes: rx }] };
+    // dueBefore already owns $or: combine both with $and so neither overwrites the other
+    if (sel.$or) {
+      sel.$and = [{ $or: sel.$or }, textClause];
+      delete sel.$or;
+    } else {
+      sel.$or = textClause.$or;
+    }
+  }
   return sel;
 };
 

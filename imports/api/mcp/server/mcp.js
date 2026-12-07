@@ -163,7 +163,7 @@ async function handleToolsCall(params) {
   let result = null;
   try {
     // 1. Check for infinite loops (protection anti-boucle)
-    detectInfiniteLoop(name);
+    detectInfiniteLoop(name, args || {});
 
     // 2. Execute the tool via adapter
     result = await callPanoramaTool(name, args || {});

@@ -6,7 +6,10 @@ import { ToolCallLogsCollection } from '/imports/api/toolCallLogs/collections';
 
 /**
  * In-memory cache for loop detection
- * Structure: Map<toolName, Array<timestamp>>
+ * Structure: Map<callKey, Array<timestamp>>, callKey = tool name + its arguments.
+ * Keyed by the exact call, not the tool alone: a loop repeats the same call, while
+ * several clients fanning out over different ids or pages are legitimate traffic
+ * (the MCP endpoint is stateless HTTP, so there is no client identity to key on).
  * Automatically cleaned every 60 seconds
  */
 const RECENT_CALLS = new Map();
@@ -17,29 +20,40 @@ const LOOP_DETECTION_THRESHOLD = 10; // Max 10 identical calls in window
 if (Meteor.isServer) {
   Meteor.setInterval(() => {
     const now = Date.now();
-    for (const [toolName, timestamps] of RECENT_CALLS.entries()) {
+    for (const [key, timestamps] of RECENT_CALLS.entries()) {
       const recent = timestamps.filter(ts => now - ts < LOOP_DETECTION_WINDOW_MS);
       if (recent.length === 0) {
-        RECENT_CALLS.delete(toolName);
+        RECENT_CALLS.delete(key);
       } else {
-        RECENT_CALLS.set(toolName, recent);
+        RECENT_CALLS.set(key, recent);
       }
     }
   }, 60000);
 }
 
+// JSON with sorted object keys, so {a,b} and {b,a} make the same call key
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
 /**
  * Detect potential infinite loops
- * Throws error if same tool called more than threshold times in window
+ * Throws error if the same call (tool + arguments) is made more than threshold times in window
  *
  * @param {string} toolName - Name of the tool being called
+ * @param {object} args - Arguments of the call
  * @throws {Error} If loop detected
  */
-export function detectInfiniteLoop(toolName) {
+export function detectInfiniteLoop(toolName, args = {}) {
   const now = Date.now();
+  const key = `${toolName}\u0000${stableStringify(args || {})}`;
 
-  // Get recent calls for this tool
-  const timestamps = RECENT_CALLS.get(toolName) || [];
+  // Get recent identical calls
+  const timestamps = RECENT_CALLS.get(key) || [];
 
   // Filter to only calls within the detection window
   const recentTimestamps = timestamps.filter(
@@ -49,7 +63,7 @@ export function detectInfiniteLoop(toolName) {
   // Check if threshold exceeded
   if (recentTimestamps.length >= LOOP_DETECTION_THRESHOLD) {
     const error = new Error(
-      `Rate limit exceeded: tool "${toolName}" called ${recentTimestamps.length} times in ${LOOP_DETECTION_WINDOW_MS / 1000} seconds ` +
+      `Rate limit exceeded: tool "${toolName}" called ${recentTimestamps.length} times with the same arguments in ${LOOP_DETECTION_WINDOW_MS / 1000} seconds ` +
       `(max ${LOOP_DETECTION_THRESHOLD} calls per ${LOOP_DETECTION_WINDOW_MS / 1000}s). ` +
       `Please wait a moment before retrying or reduce the number of calls.`
     );
@@ -61,7 +75,7 @@ export function detectInfiniteLoop(toolName) {
 
   // Record this call
   recentTimestamps.push(now);
-  RECENT_CALLS.set(toolName, recentTimestamps);
+  RECENT_CALLS.set(key, recentTimestamps);
 }
 
 /**
@@ -137,7 +151,7 @@ export function wrapToolHandler(toolName, handler, source = 'mcp') {
     let result = null;
     try {
       // 1. Check for infinite loops
-      detectInfiniteLoop(toolName);
+      detectInfiniteLoop(toolName, args);
 
       // 2. Execute the actual handler
       result = await handler(args, memory);

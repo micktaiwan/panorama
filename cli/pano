@@ -115,7 +115,8 @@ def rpc(method, params):
     return msg.get('result')
 
 
-# The server refuses more than 10 calls of one tool per 2 s (imports/api/tools/middleware.js).
+# The server refuses more than 10 identical calls (same tool, same arguments) per 2 s
+# (imports/api/tools/middleware.js), so the throttle keys on the call, not the tool.
 RATE_WINDOW, RATE_MAX = 2.0, 8
 _calls, _calls_lock = {}, threading.Lock()
 
@@ -135,7 +136,7 @@ def throttle(tool):
 def call(tool, args=None):
     """Call a tool and return its parsed payload ({data, summary, metadata} or a tool's own shape)."""
     for attempt in range(4):
-        throttle(tool)
+        throttle(f'{tool}\0{json.dumps(args or {}, sort_keys=True)}')
         try:
             return call_once(tool, args)
         except PanoError as e:
