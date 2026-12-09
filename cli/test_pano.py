@@ -83,6 +83,7 @@ def match(doc, where):
 
 class Fake:
     calls = []
+    caller = None
     rate_limit_next = 0
 
 
@@ -116,6 +117,10 @@ def tool(name, args):
                          'projectId': args.get('projectId')}}
     if name == 'tool_noteById':
         return {'data': {'note': NOTE if args['noteId'] == 'n1' else None}}
+    if name == 'tool_semanticSearch':
+        hits = [{'kind': 'note', 'id': f'note:{i}', 'title': f'hit {i}', 'url': None, 'score': 0.5 - i / 10}
+                for i in range(min(args.get('limit') or 10, 3))]
+        return {'data': {'results': hits, 'total': len(hits)}, 'summary': '', 'metadata': {}}
     if name == 'tool_bad':
         return {'error': {'code': 'X', 'message': 'boom', 'suggestion': 'try again'}}
     raise ValueError(f'Unknown tool: {name}')
@@ -127,6 +132,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        Fake.caller = self.headers.get('X-Pano-Caller')
         if self.headers.get('Authorization') != KEY:
             return self.reply(401, {'jsonrpc': '2.0', 'id': None,
                                     'error': {'code': -32000, 'message': 'Unauthorized: invalid API key'}})
@@ -242,6 +248,15 @@ class PanoTest(unittest.TestCase):
         self.assertEqual(code, 0)
         json.loads(out)
 
+    def test_caller_header_names_job_session_and_pane(self):
+        for k, v in (('AGENT_JOB_ID', 'job-9'), ('CLAUDE_CODE_SESSION_ID', 'sess-1'), ('KOVA_PANE_ID', '42')):
+            self.addCleanup(os.environ.__setitem__, k, os.environ[k]) if k in os.environ else \
+                self.addCleanup(os.environ.pop, k, None)
+            os.environ[k] = v
+        code, _, _ = run('call', 'noteById', '{"noteId":"n1"}')
+        self.assertEqual(code, 0)
+        self.assertTrue(Fake.caller.startswith('pano job=job-9 session=sess-1 pane=42 cwd=/'), Fake.caller)
+
     def test_call_prints_payload_and_accepts_short_name(self):
         code, out, _ = run('call', 'noteById', '{"noteId":"n1"}', '--data')
         self.assertEqual(code, 0)
@@ -267,6 +282,27 @@ class PanoTest(unittest.TestCase):
         code, out, err = run('call', 'noteById', '{"noteId":"n1"}', '--rows')
         self.assertEqual((code, out), (2, ''))
         self.assertIn('--rows', err)
+
+    # -- semantic search: the envelope is {"data": {"results": [...]}}, and no hit carries a snippet
+
+    def test_search_one_line_per_hit(self):
+        code, out, _ = run('search', 'Unipile')
+        self.assertEqual(code, 0)
+        lines = out.rstrip('\n').split('\n')
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0], 'note\tnote:0\thit 0\t0.500')
+        self.assertEqual([c[0] for c in Fake.calls], ['tool_semanticSearch'])
+
+    def test_search_limit_and_json(self):
+        code, out, _ = run('search', 'Unipile', '-n', '2', '--json')
+        self.assertEqual(code, 0)
+        self.assertEqual([r['title'] for r in json.loads(out)], ['hit 0', 'hit 1'])
+        self.assertEqual(Fake.calls[-1][1], {'query': 'Unipile', 'limit': 2})
+
+    def test_search_empty_query_exits_2(self):
+        code, out, err = run('search', '  ')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('query is empty', err)
 
     def test_unknown_tool_exits_1_on_stderr(self):
         code, out, err = run('call', 'nope')
@@ -522,6 +558,11 @@ class PanoTest(unittest.TestCase):
             code, out, err = run('tasks', '--active', '--due-before', bad)
             self.assertEqual((code, out), (2, ''), bad)
             self.assertIn('YYYY-MM-DD', err)
+
+    def test_notes_given_a_note_id_points_to_pano_note(self):
+        code, out, err = run('notes', 'JThPWowJya2aJWtae')
+        self.assertEqual((code, out), (1, ''))
+        self.assertIn('pano note JThPWowJya2aJWtae', err)
 
 
 if __name__ == '__main__':

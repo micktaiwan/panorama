@@ -5,6 +5,7 @@
 import { PANORAMA_MCP_TOOLS } from './handlers/index';
 import { callPanoramaTool } from './handlers/adapter';
 import { unknownArgs, unknownArgsMessage } from './handlers/args';
+import { getMCPRequestCaller } from './requestContext';
 import {
   detectInfiniteLoop,
   logToolCall
@@ -82,6 +83,8 @@ export async function handleMCPRequest(requestBody) {
   } catch (error) {
     const duration = Date.now() - startTime;
     console.error('[mcp] Request failed:', {
+      caller: getMCPRequestCaller(),
+      tool: requestBody?.params?.name,
       duration: `${duration}ms`,
       error: error.message,
       stack: error.stack
@@ -190,7 +193,7 @@ async function handleToolsCall(params) {
       duration,
       resultSize,
       source: 'mcp',
-      metadata: {}
+      metadata: { caller: getMCPRequestCaller() }
     });
   }
 }

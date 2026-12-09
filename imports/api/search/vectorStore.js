@@ -251,6 +251,13 @@ export const ensureCollection = async () => {
   }
 };
 
+// UTF-16 safe cut points: never land between the two halves of a surrogate pair
+// (an emoji), otherwise JSON.stringify emits a lone surrogate and Qdrant rejects the body.
+const isHigh = (c) => c >= 0xD800 && c <= 0xDBFF;
+const isLow = (c) => c >= 0xDC00 && c <= 0xDFFF;
+const safeEnd = (s, end) => (end > 0 && end < s.length && isHigh(s.charCodeAt(end - 1)) ? end - 1 : end);
+const safeStart = (s, start) => (start > 0 && start < s.length && isLow(s.charCodeAt(start)) ? start + 1 : start);
+
 // Split text into paragraph-based chunks with overlap
 export const splitIntoChunks = (text, minChars = 800, maxChars = 1200, overlap = 150) => {
   const clean = String(text || '').replace(/\r\n/g, '\n');
@@ -261,10 +268,10 @@ export const splitIntoChunks = (text, minChars = 800, maxChars = 1200, overlap =
     const out = [];
     let start = 0;
     while (start < s.length) {
-      const end = Math.min(s.length, start + maxChars);
+      const end = safeEnd(s, Math.min(s.length, start + maxChars));
       out.push(s.slice(start, end));
       if (end >= s.length) break;
-      start = Math.max(0, end - overlap);
+      start = safeStart(s, Math.max(0, end - overlap));
     }
     return out;
   };
@@ -285,7 +292,7 @@ export const splitIntoChunks = (text, minChars = 800, maxChars = 1200, overlap =
       // finalize current buffer
       chunks.push(buf);
       // start next; consider overlap from end of buf
-      const tail = buf.slice(Math.max(0, buf.length - overlap));
+      const tail = buf.slice(safeStart(buf, Math.max(0, buf.length - overlap)));
       buf = tail ? `${tail}\n${p}` : p;
       if (buf.length > maxChars) {
         // if still too long (rare), split

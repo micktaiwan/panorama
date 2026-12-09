@@ -129,7 +129,8 @@ WebApp.connectHandlers.use('/mcp', async (req, res, next) => {
     const requestBody = await parseJsonBody(req);
 
     // Handle JSON-RPC request within userId context
-    const response = await mcpRequestContext.run({ userId: auth.userId }, () =>
+    const caller = req.headers['x-pano-caller'] || req.headers['user-agent'] || 'unknown';
+    const response = await mcpRequestContext.run({ userId: auth.userId, caller }, () =>
       handleMCPRequest(requestBody)
     );
 

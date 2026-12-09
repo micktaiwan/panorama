@@ -156,6 +156,9 @@ Two things that do measure a UI change:
 3. Add `userId` to inserts, `ensureLoggedIn` + `ensureOwner` to update/remove, filter publications by `userId`, add MongoDB index `{ userId: 1 }` in `server/main.js` startup
 4. If searchable: register in `vectorStore.js` and call `upsertDoc`/`deleteDoc` in methods
 
+### Cutting Text Bound for Qdrant
+- Never `slice` a string at an arbitrary UTF-16 index: cutting an emoji in two leaves a lone surrogate, `JSON.stringify` emits `\ud83d`, and Qdrant rejects the upsert with "lone leading surrogate" (the note is saved, indexing fails with `vectorization-failed`). Use `safeEnd`/`safeStart` in `vectorStore.js` or `Array.from`. Guard: `imports/api/search/__tests__/chunking.server.test.js`.
+
 ### When Adding AI Features
 - Use `chatComplete()` or `embed()` from `llmProxy.js` — do NOT call a provider directly
 - Handle both streaming and non-streaming responses

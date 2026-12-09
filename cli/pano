@@ -25,6 +25,10 @@ chaining MCP calls. No new API: every command is one or more `tools/call`.
      scheduled MacTools run. 'UI Pano' is reserved for tasks created by hand in the app.
   pano notes -p P                  one line per note of a project
   pano note <noteId>               the note's markdown, ready to read
+  pano search <query> [-n N]       tool_semanticSearch, one line per hit: kind, id, title, score
+     The payload is {"data":{"results":[{kind,id,title,url,score}],"total":N}} and a hit carries no
+     snippet, so `pano call tool_semanticSearch … | python3` prints empty columns: this prints the
+     hits in one call (-n caps them, default 10, server max 50; --json for the bare rows).
   pano query <collection> [where]  tool_collectionQuery, paged past the 200 cap (JSON unless --fields a,b)
      -s TERM keeps the rows with any string field holding TERM (rows are fetched whole, then filtered).
      --sort orders every matching row before --limit cuts, on keys --fields need not list.
@@ -52,6 +56,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -84,12 +89,23 @@ def auth_header():
                         f'to {path} ({type(e).__name__}: {e})', EXIT_AUTH)
 
 
+def caller_header():
+    """Who is calling, so the server can name the culprit when a call fails ([mcp] Request failed)."""
+    parts = ['pano']
+    for key, env in (('job', 'AGENT_JOB_ID'), ('session', 'CLAUDE_CODE_SESSION_ID'), ('pane', 'KOVA_PANE_ID')):
+        if os.environ.get(env):
+            parts.append(f'{key}={os.environ[env]}')
+    parts.append('cwd=' + urllib.parse.quote(os.getcwd(), safe='/~-_.'))
+    return ' '.join(parts)
+
+
 def rpc(method, params):
     url = os.environ.get('PANO_URL', DEFAULT_URL)
     body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
     req = urllib.request.Request(url, data=body, method='POST', headers={
         'Content-Type': 'application/json',
         'Authorization': auth_header(),
+        'X-Pano-Caller': caller_header(),
     })
     timeout = float(os.environ.get('PANO_TIMEOUT', '60'))
     try:
@@ -648,6 +664,11 @@ NOTE_FIELDS = ['_id', 'title', 'updatedAt']
 
 
 def cmd_notes(a):
+    if a.stray:
+        raise PanoError(f"pano notes lists a project's notes and takes -p <project>, not a note id. "
+                        f"For a note's markdown: pano note {a.stray[0]}")
+    if not a.project:
+        raise PanoError('pano notes: -p/--project is required', EXIT_USAGE)
     fields = parse_fields(a.fields, NOTE_FIELDS)
     projects = resolve_projects(a.project)
     where = {'projectId': {'in': [p['_id'] for p in projects]}}
@@ -672,6 +693,25 @@ def cmd_note(a):
         print()
     content = note.get('content') or ''
     sys.stdout.write(content if content.endswith('\n') or not content else content + '\n')
+
+
+SEARCH_FIELDS = ['kind', 'id', 'title']
+
+
+def cmd_search(a):
+    """tool_semanticSearch, one line per hit: the envelope and the columns, handled here."""
+    query = a.query.strip()
+    if not query:
+        raise PanoError('query is empty', EXIT_USAGE)
+    hits = rows_of(call('tool_semanticSearch', {'query': query, 'limit': a.limit}))
+    if a.json:
+        json.dump(hits, sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write('\n')
+        return
+    for h in hits:
+        score = h.get('score')
+        print('\t'.join([cell(h.get(f)) for f in SEARCH_FIELDS]
+                        + [f'{score:.3f}' if isinstance(score, (int, float)) else '-']))
 
 
 def cmd_query(a):
@@ -768,7 +808,8 @@ def build_parser():
     s.set_defaults(fn=cmd_add)
 
     s = sub.add_parser('notes', help='one line per note of a project: id, title, updatedAt')
-    s.add_argument('-p', '--project', action='append', required=True)
+    s.add_argument('-p', '--project', action='append')
+    s.add_argument('stray', nargs='*', help=argparse.SUPPRESS)
     s.add_argument('--limit', type=int)
     s.add_argument('--fields', help="columns, comma list ('id' means '_id')")
     s.add_argument('--json', action='store_true')
@@ -779,6 +820,13 @@ def build_parser():
     s.add_argument('--body', action='store_true', help='content only, no header')
     s.add_argument('--json', action='store_true')
     s.set_defaults(fn=cmd_note)
+
+    s = sub.add_parser('search', help='tool_semanticSearch, one line per hit: kind, id, title, score')
+    s.add_argument('query')
+    s.add_argument('-n', '--limit', type=int, default=10,
+                   help='max hits (default 10, the server caps at 50)')
+    s.add_argument('--json', action='store_true', help='the hits as a bare JSON array')
+    s.set_defaults(fn=cmd_search)
 
     s = sub.add_parser('query', help='tool_collectionQuery without the 200 cap')
     s.add_argument('collection')
