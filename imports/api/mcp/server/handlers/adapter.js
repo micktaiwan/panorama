@@ -1,6 +1,7 @@
 // Adapter to call Panorama tool handlers from MCP
 
 import { TOOL_HANDLERS } from '/imports/api/tools/handlers';
+import { getMCPRequestCaller } from '../requestContext';
 
 /**
  * Execute a Panorama tool and return MCP-formatted result
@@ -48,6 +49,7 @@ export async function callPanoramaTool(toolName, args = {}) {
   } catch (error) {
     const duration = Date.now() - startTime;
     console.error(`[mcp] Tool failed: ${toolName}`, {
+      caller: getMCPRequestCaller(),
       duration: `${duration}ms`,
       error: error.message,
       stack: error.stack

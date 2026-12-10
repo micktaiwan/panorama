@@ -679,6 +679,10 @@ def cmd_notes(a):
 
 
 def cmd_note(a):
+    ids = a.noteId[1:] if a.noteId[0] == 'get' else a.noteId
+    if len(ids) != 1:
+        raise PanoError('usage: pano note <noteId>')
+    a.noteId = ids[0]
     note = data_of(call('tool_noteById', {'noteId': a.noteId})).get('note')
     if not note:
         raise PanoError(f'Note not found: {a.noteId}')
@@ -816,7 +820,7 @@ def build_parser():
     s.set_defaults(fn=cmd_notes)
 
     s = sub.add_parser('note', help="a note's markdown")
-    s.add_argument('noteId')
+    s.add_argument('noteId', nargs='+', help="note id (a leading 'get' is tolerated)")
     s.add_argument('--body', action='store_true', help='content only, no header')
     s.add_argument('--json', action='store_true')
     s.set_defaults(fn=cmd_note)
