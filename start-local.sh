@@ -28,12 +28,12 @@ METEOR_PORT=4000
 tunnel() {
   local name="$1" local_port="$2" remote_port="$3"
   if lsof -i :"$local_port" -P -n >/dev/null 2>&1; then
-    if pgrep -f -- "-L ${local_port}:localhost:${remote_port} ${VPS_HOST}" >/dev/null 2>&1; then
+    if LC_ALL=C pgrep -f -- "-L ${local_port}:localhost:${remote_port} ${VPS_HOST}" >/dev/null 2>&1; then
       echo "✓ Tunnel $name déjà actif sur :$local_port → $VPS_HOST"
       return 0
     fi
     echo "✗ Le port $local_port est pris, mais pas par un tunnel vers $VPS_HOST :"
-    pgrep -fl -- "-L ${local_port}:" 2>/dev/null | sed 's/^/    /'
+    LC_ALL=C pgrep -fl -- "-L ${local_port}:" 2>/dev/null | sed 's/^/    /'
     echo "  Tuer ce tunnel, puis relancer :"
     echo "    pkill -f 'ssh.*-L ${local_port}:'"
     exit 1

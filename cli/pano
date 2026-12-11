@@ -30,6 +30,8 @@ chaining MCP calls. No new API: every command is one or more `tools/call`.
      snippet, so `pano call tool_semanticSearch … | python3` prints empty columns: this prints the
      hits in one call (-n caps them, default 10, server max 50; --json for the bare rows).
   pano query <collection> [where]  tool_collectionQuery, paged past the 200 cap (JSON unless --fields a,b)
+     The JSON is a bare array of rows (no envelope, no `data` key); `pano note <id> --json` is the bare
+     note object (`content` at top level), not {"note": …}.
      -s TERM keeps the rows with any string field holding TERM (rows are fetched whole, then filtered).
      --sort orders every matching row before --limit cuts, on keys --fields need not list.
      A bare date ("2026-12-04") on a date field means that whole local day: it goes out under both
@@ -37,7 +39,9 @@ chaining MCP calls. No new API: every command is one or more `tools/call`.
      matched nothing on `createdAt`/`updatedAt`, which hold datetimes (silently: exit 0, no rows).
 
 Output: compact tab-separated lines by default (except `query`, which prints JSON unless --fields is given); --json prints the JSON payload (no-op on `call`/`schema`, which always do);
---fields a,b,c picks the columns. Errors go to stderr with a non-zero exit code:
+--fields a,b,c picks the columns. TSV redirected to a file adds one stderr line naming --json
+(a pipe and a terminal stay quiet): that output is not JSON, and a `.json` filename changes
+nothing. Errors go to stderr with a non-zero exit code:
   1 tool error (unknown tool, bad argument, not found)   2 usage
   3 authentication (401)                                 4 server unreachable
 
@@ -52,6 +56,7 @@ import difflib
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -121,7 +126,8 @@ def rpc(method, params):
         raise PanoError(f'HTTP {e.code}: {detail}', code)
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
         reason = getattr(e, 'reason', e)
-        raise PanoError(f'Panorama MCP server unreachable at {url}: {reason}', EXIT_DOWN)
+        hint = ' — start it: launchctl start com.mickaelfm.panorama' if url == DEFAULT_URL else ''
+        raise PanoError(f'Panorama MCP server unreachable at {url}: {reason}{hint}', EXIT_DOWN)
     try:
         msg = json.loads(raw)
     except ValueError:
@@ -298,11 +304,34 @@ def cell(v):
     return s.replace('\t', ' ').replace('\n', ' ')
 
 
+_tsv_hint = False
+
+
+def tsv_redirect_hint():
+    """Say the output is TSV when stdout is a file, since a redirect gets parsed later.
+
+    Two failures of the same shape (06/12/2026, 11/12/2026): `pano tasks --fields … > f`
+    then `json.load(f)`, which dies on `Expecting value: line 1 column 1`. A pipe and a
+    terminal stay silent: only a regular file means someone reads it as data.
+    """
+    global _tsv_hint
+    if _tsv_hint:
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(sys.stdout.fileno()).st_mode):
+            return
+    except (AttributeError, OSError):
+        return
+    _tsv_hint = True
+    print('pano: this is TSV, not JSON — add --json to read it with json.load', file=sys.stderr)
+
+
 def print_rows(rows, fields, as_json):
     if as_json:
         json.dump(rows, sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write('\n')
         return
+    tsv_redirect_hint()
     if rows:
         known = set()
         for r in rows:
@@ -712,6 +741,7 @@ def cmd_search(a):
         json.dump(hits, sys.stdout, ensure_ascii=False, indent=1)
         sys.stdout.write('\n')
         return
+    tsv_redirect_hint()
     for h in hits:
         score = h.get('score')
         print('\t'.join([cell(h.get(f)) for f in SEARCH_FIELDS]

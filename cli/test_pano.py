@@ -11,6 +11,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -180,6 +181,7 @@ class PanoTest(unittest.TestCase):
         os.environ.update(self.env)
         Fake.calls, Fake.rate_limit_next = [], 0
         pano._calls.clear()
+        pano._tsv_hint = False
 
     def tearDown(self):
         for k, v in self.saved.items():
@@ -397,6 +399,31 @@ class PanoTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(out.splitlines()), 3)  # the dash cells still print
         self.assertIn('no row carries idd', err)
+
+    def test_tsv_redirected_to_a_file_points_at_json(self):
+        # `pano tasks --fields … > f` then json.load(f) died on the TSV (06/12 and 11/12/2026).
+        err = io.StringIO()
+        with tempfile.TemporaryFile('w+') as f:
+            with contextlib.redirect_stdout(f), contextlib.redirect_stderr(err):
+                code = pano.main(['tasks', '-p', 'p1', '--fields', '_id'])
+            f.seek(0)
+            body = f.read()
+        self.assertEqual(code, 0)
+        self.assertEqual(body.split(), ['t1', 't3'])
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertIn('add --json', err.getvalue())
+
+    def test_tsv_into_a_pipe_stays_quiet(self):
+        code, out, err = run('tasks', '-p', 'p1', '--fields', '_id')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(out.split(), ['t1', 't3'])
+
+    def test_json_redirected_to_a_file_says_nothing(self):
+        err = io.StringIO()
+        with tempfile.TemporaryFile('w+') as f:
+            with contextlib.redirect_stdout(f), contextlib.redirect_stderr(err):
+                code = pano.main(['tasks', '-p', 'p1', '--json'])
+        self.assertEqual((code, err.getvalue()), (0, ''))
 
     # -- tasks
 
