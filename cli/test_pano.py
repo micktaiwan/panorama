@@ -114,6 +114,8 @@ def tool(name, args):
     if name == 'tool_createTask':
         if not str(args.get('author') or '').strip():
             return {'error': {'code': 'MISSING_PARAMETER', 'message': 'author is required'}}
+        if args.get('projectId') == 'gone':
+            return {'error': {'code': 'PROJECT_NOT_FOUND', 'message': 'Project not found: "gone"'}}
         return {'data': {'taskId': 'new1', 'title': args['title'], 'author': args['author'],
                          'projectId': args.get('projectId')}}
     if name == 'tool_noteById':
@@ -170,7 +172,9 @@ class PanoTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = HTTPServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
-        cls.env = {'PANO_URL': f'http://127.0.0.1:{cls.server.server_port}/mcp', 'PANO_KEY': 'pano_test'}
+        cls.spool_dir = tempfile.mkdtemp()
+        cls.env = {'PANO_URL': f'http://127.0.0.1:{cls.server.server_port}/mcp', 'PANO_KEY': 'pano_test',
+                   'PANO_SPOOL': os.path.join(cls.spool_dir, 'pending-tasks.jsonl')}
 
     @classmethod
     def tearDownClass(cls):
@@ -180,6 +184,8 @@ class PanoTest(unittest.TestCase):
         self.saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
         Fake.calls, Fake.rate_limit_next = [], 0
+        for f in os.listdir(self.spool_dir):
+            os.remove(os.path.join(self.spool_dir, f))
         pano._calls.clear()
         pano._tsv_hint = False
 
@@ -210,8 +216,55 @@ class PanoTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, 'new1\tDo X\tauthor=skill /coach\n')
         name, args = [c for c in Fake.calls if c[0] == 'tool_createTask'][0]
+        self.assertRegex(args.pop('requestId'), r'^[0-9a-f]{32}$')
         self.assertEqual(args, {'title': 'Do X', 'author': 'skill /coach', 'projectId': 'p3',
                                 'tags': ['a'], 'isUrgent': True})
+
+    def spooled(self, suffix=''):
+        path = os.environ['PANO_SPOOL'].replace('.jsonl', suffix + '.jsonl')
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(l) for l in f if l.strip()]
+
+    def test_add_with_server_down_queues_then_next_call_sends_it(self):
+        self.without_author_env()
+        up = os.environ['PANO_URL']
+        os.environ['PANO_URL'] = 'http://127.0.0.1:9/mcp'
+        code, out, err = run('add', 'Do X', '--author', 'skill /x')
+        self.assertEqual((code, out), (5, ''))
+        self.assertIn('queued', err)
+        self.assertIn('Do not create it again', err)
+        [entry] = self.spooled()
+        self.assertEqual(entry['args']['title'], 'Do X')
+        rid = entry['args']['requestId']
+        # still down: the queued task stays queued, nothing doubled
+        run('projects')
+        self.assertEqual(len(self.spooled()), 1)
+        os.environ['PANO_URL'] = up
+        code, _, err = run('projects')
+        self.assertEqual(code, 0)
+        self.assertIn('sent queued task new1\tDo X', err)
+        self.assertEqual(self.spooled(), [])
+        sent = [a for n, a in Fake.calls if n == 'tool_createTask']
+        self.assertEqual([a['requestId'] for a in sent], [rid])
+
+    def test_call_create_task_is_queued_too(self):
+        os.environ['PANO_URL'] = 'http://127.0.0.1:9/mcp'
+        code, _, _ = run('call', 'createTask', '{"title":"Do Y","author":"skill /y"}')
+        self.assertEqual(code, 5)
+        self.assertEqual(self.spooled()[0]['args']['title'], 'Do Y')
+
+    def test_queued_task_the_server_refuses_moves_to_rejected(self):
+        with open(os.environ['PANO_SPOOL'], 'w') as f:
+            f.write(json.dumps({'args': {'title': 'Bad', 'author': 'a', 'projectId': 'gone', 'requestId': 'r1'}}) + '\n')
+            f.write(json.dumps({'args': {'title': 'Good', 'author': 'a', 'requestId': 'r2'}}) + '\n')
+        code, _, err = run('projects')
+        self.assertEqual(code, 0)
+        self.assertIn('refused by the server', err)
+        self.assertIn('sent queued task new1\tGood', err)
+        self.assertEqual(self.spooled(), [])
+        self.assertEqual([e['args']['title'] for e in self.spooled('.rejected')], ['Bad'])
 
     def test_add_author_defaults_from_env(self):
         self.without_author_env()
@@ -398,6 +451,16 @@ class PanoTest(unittest.TestCase):
         code, out, err = run('tasks', '-p', 'alpha', '--fields', 'idd', '--status', 'all')
         self.assertEqual(code, 0)
         self.assertEqual(len(out.splitlines()), 3)  # the dash cells still print
+        self.assertIn('no row carries idd', err)
+
+    def test_unknown_field_is_named_on_stderr_in_json_mode(self):
+        # `--fields idd --json` used to dump the rows and say nothing, where the table mode named it.
+        code, out, err = run('tasks', '-p', 'alpha', '--fields', 'idd', '--status', 'all', '--json')
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out)), 3)
+        self.assertIn('no row carries idd', err)
+        code, _, err = run('query', 'tasks', '--fields', 'idd', '--json')
+        self.assertEqual(code, 0)
         self.assertIn('no row carries idd', err)
 
     def test_tsv_redirected_to_a_file_points_at_json(self):

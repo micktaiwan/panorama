@@ -644,21 +644,6 @@ export const CommandPalette = ({ open, onClose, defaultTab, defaultProjectId = '
       onClose={onClose}
       title="Command Palette"
       icon="⌘"
-      leftPanel={(
-        <svg className="cmdPaletteIcon" width="72" height="72" viewBox="0 0 72 72" aria-hidden="true">
-          <defs>
-            <linearGradient id="cmdPaletteGrad" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stopColor="#4f46e5" />
-              <stop offset="100%" stopColor="#22c55e" />
-            </linearGradient>
-          </defs>
-          <rect className="cmdPaletteIconBg" x="0" y="0" width="72" height="72" rx="12" />
-          <g fill="none" stroke="url(#cmdPaletteGrad)" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="30" cy="30" r="10" />
-            <line x1="38" y1="38" x2="50" y2="50" />
-          </g>
-        </svg>
-      )}
       panelClassName="wide"
       closable={false}
     >

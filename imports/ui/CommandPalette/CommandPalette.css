@@ -62,16 +62,6 @@
   box-shadow: 0 1px 0 var(--border);
 }
 
-/* Left panel icon theme adaptation */
-.cmdPaletteIcon {
-  display: block;
-}
-.cmdPaletteIconBg {
-  fill: var(--bg-deep, var(--surface));
-  stroke: var(--border);
-  stroke-opacity: 0.5;
-}
-
 /* Create panes */
 .createTaskPane { margin-top: 8px; }
 .formRow { display: flex; align-items: center; }

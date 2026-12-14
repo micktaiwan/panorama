@@ -128,7 +128,9 @@ Meteor.methods({
       await upsertDoc({ kind: 'task', id: _id, text, projectId: sanitized.projectId || null, userId: this.userId });
     } catch (e) {
       console.error('[search][tasks.insert] upsert failed', e);
-      vectorError = e instanceof Meteor.Error ? e : new Meteor.Error('vectorization-failed', 'Search indexing failed, but your task was saved.', { insertedId: _id });
+      // Always carry insertedId: a caller (tool_createTask) needs the id of the saved task,
+      // and vectorStore's own Meteor.Error would otherwise be rethrown without it.
+      vectorError = new Meteor.Error('vectorization-failed', 'Search indexing failed, but your task was saved.', { insertedId: _id, cause: e?.reason || e?.message });
     }
     if (vectorError) throw vectorError;
     return _id;
@@ -190,7 +192,7 @@ Meteor.methods({
         await upsertDoc({ kind: 'task', id: taskId, text, projectId: next && next.projectId, userId: this.userId });
       } catch (e) {
         console.error('[search][tasks.update] upsert failed', e);
-        vectorError = e instanceof Meteor.Error ? e : new Meteor.Error('vectorization-failed', 'Search indexing failed, but your change was saved.');
+        vectorError = new Meteor.Error('vectorization-failed', 'Search indexing failed, but your change was saved.', { cause: e?.reason || e?.message });
       }
     }
     if (vectorError) throw vectorError;

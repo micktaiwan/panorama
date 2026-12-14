@@ -60,6 +60,27 @@ describe('Tool handlers (TDD - nouvelle structure)', function () {
     assert.strictEqual(parsed.author, 'test suite', 'Should return task author');
   });
 
+  it('tool_createTask with the same requestId returns the task already created', async function () {
+    const requestId = `req-${Date.now()}`;
+    const args = { title: `Retried create ${Date.now()}`, author: 'test suite', requestId };
+    const first = JSON.parse((await TOOL_HANDLERS.tool_createTask(args, {})).output);
+    const again = JSON.parse((await TOOL_HANDLERS.tool_createTask({ ...args, title: `${args.title} renamed` }, {})).output);
+    assert.strictEqual(again.taskId, first.taskId);
+    assert.strictEqual(again.deduplicated, true);
+    const { TasksCollection } = await import('/imports/api/tasks/collections');
+    assert.strictEqual(await TasksCollection.find({ clientRequestId: requestId }).countAsync(), 1);
+  });
+
+  it('tool_createTask retried without requestId within 10 minutes is not doubled', async function () {
+    const args = { title: `Agent retry ${Date.now()}`, author: 'test suite' };
+    const first = JSON.parse((await TOOL_HANDLERS.tool_createTask(args, {})).output);
+    const again = JSON.parse((await TOOL_HANDLERS.tool_createTask(args, {})).output);
+    assert.strictEqual(again.taskId, first.taskId);
+    assert.strictEqual(again.deduplicated, true);
+    const other = JSON.parse((await TOOL_HANDLERS.tool_createTask({ ...args, author: 'another agent' }, {})).output);
+    assert.notStrictEqual(other.taskId, first.taskId, 'another author is another task');
+  });
+
   it('tool_createTask should refuse a task without author', async function () {
     const result = await TOOL_HANDLERS.tool_createTask({ title: `No author ${Date.now()}` }, {});
     assert.ok(/author is required/.test(result.output), 'Should reject a missing author');

@@ -17,6 +17,18 @@ const getMCPUserId = () => {
 
 // Call a Meteor method with a simulated userId context (for MCP server-to-server calls).
 import { callMethodAs } from '/imports/api/_shared/callMethodAs';
+
+// A write whose search indexing failed is still saved (the method throws
+// vectorization-failed after the insert/update, and vectorStore queues an index
+// retry). Reporting it as a failure makes an agent retry (duplicate) or give up
+// on a task that exists, so the write tools answer success with this warning.
+const INDEX_WARNING = 'Saved, but search indexing failed; it is retried automatically.';
+const isIndexingFailure = (e) => e?.error === 'vectorization-failed';
+
+// A retried tool_createTask (agent retry, pano replaying a queued call) must not
+// create the task twice: same requestId, or same title + author + project within
+// this window, returns the task already created.
+const CREATE_DEDUPE_WINDOW_MS = 10 * 60 * 1000;
 import {
   buildProjectByNameSelector,
   buildByProjectSelector,
@@ -1477,11 +1489,39 @@ export const TOOL_HANDLERS = {
     if (typeof args?.isImportant === 'boolean') doc.isImportant = args.isImportant;
     if (Array.isArray(args?.tags)) doc.tags = args.tags.map(t => String(t));
     if (args?.assigneeId) doc.assigneeId = String(args.assigneeId).trim();
+    const requestId = String(args?.requestId || '').trim();
+    if (requestId) doc.clientRequestId = requestId;
 
     const mcpUserId = getMCPUserId();
-    const taskId = await callMethodAs('tasks.insert', mcpUserId, doc);
+    const { TasksCollection, NOT_DELETED } = await import('/imports/api/tasks/collections');
+    const sameRequest = requestId
+      ? await TasksCollection.findOneAsync({ userId: mcpUserId, clientRequestId: requestId }, { fields: { _id: 1 } })
+      : null;
+    const sameRecent = sameRequest || await TasksCollection.findOneAsync({
+      userId: mcpUserId,
+      title,
+      author,
+      projectId: doc.projectId || null,
+      createdAt: { $gte: new Date(Date.now() - CREATE_DEDUPE_WINDOW_MS) },
+      ...NOT_DELETED
+    }, { fields: { _id: 1 } });
+    if (sameRecent) {
+      console.log(`[tool_createTask] Duplicate create returned the existing task: ${sameRecent._id}`);
+      const dup = { taskId: sameRecent._id, title, author, projectId: doc.projectId || null, deduplicated: true };
+      return buildSuccessResponse(dup, 'tool_createTask', { policy: 'write' });
+    }
 
-    const result = { taskId, title, author, projectId: doc.projectId || null };
+    let taskId;
+    let indexWarning;
+    try {
+      taskId = await callMethodAs('tasks.insert', mcpUserId, doc);
+    } catch (e) {
+      if (!isIndexingFailure(e) || !e.details?.insertedId) throw e;
+      taskId = e.details.insertedId;
+      indexWarning = INDEX_WARNING;
+    }
+
+    const result = { taskId, title, author, projectId: doc.projectId || null, ...(indexWarning ? { indexWarning } : {}) };
     if (memory) {
       memory.ids = memory.ids || {};
       memory.ids.taskId = taskId;
@@ -1565,7 +1605,15 @@ export const TOOL_HANDLERS = {
       });
     }
 
-    const res = await callMethodAs('tasks.update', userId, taskId, modifier);
+    let res;
+    let indexWarning;
+    try {
+      res = await callMethodAs('tasks.update', userId, taskId, modifier);
+    } catch (e) {
+      if (!isIndexingFailure(e)) throw e;
+      res = 1; // the update ran before indexing failed
+      indexWarning = INDEX_WARNING;
+    }
 
     // Verify that the update actually modified a document
     if (res === 0) {
@@ -1578,7 +1626,7 @@ export const TOOL_HANDLERS = {
 
     console.log(`[tool_updateTask] Successfully updated task: ${taskId}`);
 
-    const result = { updated: true, taskId };
+    const result = { updated: true, taskId, ...(indexWarning ? { indexWarning } : {}) };
     if (memory) {
       memory.ids = memory.ids || {};
       memory.ids.taskId = taskId;

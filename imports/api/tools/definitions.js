@@ -440,7 +440,8 @@ export const TOOL_DEFINITIONS = [
         isUrgent: { type: 'boolean', description: 'Mark as urgent (optional)' },
         isImportant: { type: 'boolean', description: 'Mark as important (optional)' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Free-text tags/labels (optional)' },
-        assigneeId: { type: 'string', description: 'User id of the person responsible for the task. Must be a member of the project (or the owner when no project). Different from ownership: the task always belongs to the caller, assigneeId marks who is responsible (optional)' }
+        assigneeId: { type: 'string', description: 'User id of the person responsible for the task. Must be a member of the project (or the owner when no project). Different from ownership: the task always belongs to the caller, assigneeId marks who is responsible (optional)' },
+        requestId: { type: 'string', description: 'Idempotency key (optional): a retry with the same requestId returns the task already created instead of a second one. A retry without it is also caught when title, author and project match a task created in the last 10 minutes (the answer then has deduplicated: true)' }
       },
       required: ['title', 'author']
     }

@@ -48,6 +48,7 @@ source ~/.env.secrets; mongosh "mongodb://$PANORAMA_MONGO_USER:$PANORAMA_MONGO_P
 - **All collections** have `userId` field. Auth helpers in `imports/api/_shared/auth.js`: `ensureLoggedIn(userId)`, `ensureOwner(collection, docId, userId)`. Publications filter by `this.userId`. Exception: `appPreferences` is a global singleton (no userId)
 - Client uses `useTracker`, `useFind`, and custom hooks like `useSingle()` for reactive queries
 - **`tasks.author` is required** (free text, since 2026-12-05): `tasks.insert` throws `author-required` without it. The app's own create paths send `'UI Pano'`; MCP callers (`tool_createTask`) and `pano add` name the skill, agent or session creating the task. Older tasks have no author.
+- **A task an agent creates is never lost nor doubled**: `tool_createTask` dedupes on `requestId` (stored as `clientRequestId`) and on same title + author + project within 10 min (`deduplicated: true`); `tool_createTask`/`tool_updateTask` answer success with `indexWarning` when only search indexing failed (the write is saved, `vectorStore.js` queues the index retry). `pano` sends a `requestId` on every creation and, when the server is unreachable, queues it in `~/.local/state/pano/pending-tasks.jsonl` (exit 5) and replays it on its next call.
 - Collections: see imports/api/* (projects, tasks, notes, noteSessions, noteLines, situations, people, teams, budget, calendar, alarms, files, links, chats, userLogs, emails, appPreferences, userPreferences, errors)
 
 ### AI Integration
