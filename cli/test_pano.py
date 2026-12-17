@@ -561,6 +561,10 @@ class PanoTest(unittest.TestCase):
         self.assertEqual(out[1].split(), ['t1'])
         self.assertEqual(run('query', 'tasks', '{"projectId":"p1"}', '-s', 'zzz')[0], 0)
 
+    def test_query_where_id_means_underscore_id(self):
+        run('query', 'tasks', '{"id":{"in":["t1"]}}', '--fields', 'id')
+        self.assertEqual(Fake.calls[-1][1]['where'], {'_id': {'in': ['t1']}})
+
     def test_unknown_where_operator_hints_the_search_flag(self):
         code, _, err = run('query', 'tasks', '{"title":{"contains":"Relancer"}}')
         self.assertEqual(code, 1)

@@ -834,6 +834,9 @@ def cmd_search(a):
 
 def cmd_query(a):
     where = parse_json_arg(a.where, 'where') if a.where else None
+    if isinstance(where, dict) and 'id' in where and '_id' not in where:
+        # Like --fields, where keys say 'id' for '_id': the server only knows '_id'.
+        where = {('_id' if k == 'id' else k): v for k, v in where.items()}
     sort = parse_json_arg(a.sort, 'sort') if a.sort else None
     if sort is not None and not isinstance(sort, dict):
         raise PanoError('--sort wants a JSON object, e.g. {"updatedAt":-1}', EXIT_USAGE)
