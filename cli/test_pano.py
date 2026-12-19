@@ -48,7 +48,7 @@ NOTES = [  # in p4, the lowest _id is the oldest note
     {'_id': 'b1', 'projectId': 'p4', 'title': 'New', 'updatedAt': '2026-12-01T10:00:00Z'},
 ]
 WHERE_FIELDS = {'tasks': {'_id', 'title', 'status', 'deadline', 'projectId', 'isUrgent', 'isImportant',
-                          'createdAt', 'updatedAt'},
+                          'createdAt', 'updatedAt', 'tags'},
                 'projects': {'_id', 'name'}, 'notes': {'_id', 'projectId', 'title'}}
 
 
@@ -533,6 +533,23 @@ class PanoTest(unittest.TestCase):
     def test_search_filters_on_title(self):
         self.assertEqual(run('tasks', '-p', 'p1', '-s', 'NO STATUS', '--fields', '_id')[1].split(), ['t3'])
         self.assertEqual(run('tasks', '-p', 'p1', '-s', 'nothing')[1], '')
+
+    def test_hide_waiting_leaves_out_tasks_whose_follow_up_is_not_due(self):
+        waiting = [
+            {'_id': 'w1', 'projectId': 'p5', 'title': 'follow-up later', 'status': 'todo',
+             'deadline': '2099-01-01T00:00:00.000Z', 'tags': ['attente'], 'userId': ME},
+            {'_id': 'w2', 'projectId': 'p5', 'title': 'follow-up due', 'status': 'todo',
+             'deadline': '2020-01-01T00:00:00.000Z', 'tags': ['attente'], 'userId': ME},
+            {'_id': 'w3', 'projectId': 'p5', 'title': 'plain', 'status': 'todo', 'deadline': None,
+             'tags': ['x'], 'userId': ME},
+        ]
+        project = {'_id': 'p5', 'name': 'Waiting room', 'status': 'active', 'memberIds': [ME]}
+        TASKS.extend(waiting)
+        PROJECTS.append(project)
+        self.addCleanup(lambda: [TASKS.remove(t) for t in waiting] and None)
+        self.addCleanup(PROJECTS.remove, project)
+        self.assertEqual(sorted(run('tasks', '-p', 'p5', '--fields', '_id')[1].split()), ['w1', 'w2', 'w3'])
+        self.assertEqual(sorted(run('tasks', '-p', 'p5', '--hide-waiting', '--fields', '_id')[1].split()), ['w2', 'w3'])
 
     def test_tasks_json(self):
         rows = json.loads(run('tasks', '-p', 'p1', '--json', '--fields', '_id,title')[1])

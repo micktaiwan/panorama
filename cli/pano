@@ -625,7 +625,7 @@ def tasks_by_query(projects, statuses, fields, raw):
         clauses.append(clause)
     where = clauses[0] if len(clauses) == 1 else ({'and': clauses} if clauses else None)
     select = None if raw else sorted(set(fields) | {'projectId', 'deadline', 'title', 'status',
-                                                    'isUrgent', 'isImportant'})
+                                                    'isUrgent', 'isImportant', 'tags'})
     return query_all('tasks', where=where, select=select)
 
 
@@ -640,7 +640,20 @@ def keep_task(t, statuses, a):
         return False
     if a.urgent and not t.get('isUrgent'):
         return False
+    if a.hide_waiting and is_waiting(t):
+        return False
     return True
+
+
+WAITING_TAG = 'attente'
+
+
+def is_waiting(t, today=None):
+    """A task waiting on someone else: tagged 'attente' and its follow-up date (deadline) not reached."""
+    if WAITING_TAG not in (t.get('tags') or []):
+        return False
+    today = today or datetime.date.today().isoformat()
+    return not t.get('deadline') or t['deadline'][:10] > today
 
 
 TASK_FIELDS = ['_id', 'title', 'status', 'deadline']
@@ -901,6 +914,9 @@ def build_parser():
                                          "tasks '<where>' -s TERM; the DSL has no `contains`)")
     s.add_argument('--important', action='store_true')
     s.add_argument('--urgent', action='store_true')
+    s.add_argument('--hide-waiting', action='store_true',
+                   help="leave out tasks tagged 'attente' whose follow-up date (deadline) is not reached: "
+                        "they wait on someone else and are not part of the backlog")
     s.add_argument('--group', action='store_true', help='group by project')
     s.add_argument('--limit', type=int)
     s.add_argument('--fields', help="columns, comma list ('id' means '_id')")
