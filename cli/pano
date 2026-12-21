@@ -728,6 +728,8 @@ def cmd_tasks(a):
 
 
 def cmd_task(a):
+    if len(a.taskId) > 1 and a.taskId[0] == 'get':
+        a.taskId = a.taskId[1:]  # tolerate the guessed `pano task get <id>`
     rows = query_all('tasks', where={'_id': {'in': a.taskId}})
     found = {r.get('_id'): r for r in rows}
     missing = [t for t in a.taskId if t not in found]
