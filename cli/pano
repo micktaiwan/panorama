@@ -14,8 +14,9 @@ chaining MCP calls. No new API: every command is one or more `tools/call`.
      `for t in d["data"]` iterates over the envelope's keys. --rows gives the rows, [] included.
   pano projects [--all]            one line per project (not done, by default)
   pano tasks [-p P]... [--active]  one line per task (open ones by default; --all keeps done too)
-     -s TERM keeps the tasks whose title holds TERM (case-insensitive): the where DSL has
-     eq ne lt lte gt gte in nin only, no `contains`. The notes hold the rest of the text:
+     -s TERM keeps the tasks whose title holds TERM (case-insensitive). The where DSL has
+     eq ne lt lte gt gte in nin, plus `contains` applied by `pano query` on a top-level field
+     (no regex). The notes hold the rest of the text:
      `pano query tasks '<where>' -s TERM --fields id,title` searches them too.
   pano task <taskId>...            one or more tasks by id, with author, tags and notes
      A co-member's task of a shared project is found while it is open (not done, not idea).
@@ -852,17 +853,27 @@ def cmd_query(a):
     if isinstance(where, dict) and 'id' in where and '_id' not in where:
         # Like --fields, where keys say 'id' for '_id': the server only knows '_id'.
         where = {('_id' if k == 'id' else k): v for k, v in where.items()}
+    # The server DSL has no substring operator, but {"title": {"contains": "x"}} is what gets
+    # guessed: apply it here, on top-level fields.
+    contains = {}
+    if isinstance(where, dict):
+        contains = {k: v['contains'].casefold() for k, v in where.items()
+                    if isinstance(v, dict) and list(v) == ['contains'] and isinstance(v['contains'], str)}
+        where = {k: v for k, v in where.items() if k not in contains} or None
     sort = parse_json_arg(a.sort, 'sort') if a.sort else None
     if sort is not None and not isinstance(sort, dict):
         raise PanoError('--sort wants a JSON object, e.g. {"updatedAt":-1}', EXIT_USAGE)
     fields = parse_fields(a.fields, None)
     # --search matches client-side (the where DSL has no contains), so it fetches whole rows and
     # applies after paging: a server-side select/limit would narrow what it can look at.
-    rows = query_all(a.collection, where=where, select=None if a.search else fields,
-                     sort=sort, limit=None if a.search else a.limit)
-    if a.search:
-        needle = a.search.casefold()
-        rows = [r for r in rows if any(isinstance(v, str) and needle in v.casefold() for v in r.values())]
+    local = bool(a.search or contains)
+    rows = query_all(a.collection, where=where, select=None if local else fields,
+                     sort=sort, limit=None if local else a.limit)
+    if local:
+        needle = (a.search or '').casefold()
+        rows = [r for r in rows
+                if (not needle or any(isinstance(v, str) and needle in v.casefold() for v in r.values()))
+                and all(isinstance(r.get(k), str) and v in r[k].casefold() for k, v in contains.items())]
         if a.limit is not None:
             rows = rows[:a.limit]
     if a.json or not fields:
@@ -970,10 +981,11 @@ def build_parser():
 
     s = sub.add_parser('query', help='tool_collectionQuery without the 200 cap')
     s.add_argument('collection')
-    s.add_argument('where', nargs='?', help='where DSL as JSON, or - for stdin; operators: eq ne lt lte gt gte in nin (no regex, no $ prefix)')
+    s.add_argument('where', nargs='?', help='where DSL as JSON, or - for stdin; operators: eq ne lt lte gt gte in nin (no regex, no $ prefix), plus '
+                                  'contains on a top-level field, applied client-side')
     s.add_argument('--fields', help='select, comma list (enables compact lines)')
     s.add_argument('-s', '--search', help='any string field holding this substring: rows are fetched '
-                                         'whole, then filtered (the where DSL has no `contains`)')
+                                         'whole, then filtered')
     s.add_argument('--sort', help='JSON, e.g. {"updatedAt":-1}')
     s.add_argument('--limit', type=int)
     s.add_argument('--json', action='store_true')
@@ -1007,7 +1019,7 @@ def main(argv=None):
         if 'Unknown where operator' in str(e):
             # The DSL has no substring operator, and `contains` is the intuitive guess.
             print("pano: note: no substring operator in the where DSL — `pano tasks -s TERM` "
-                  "(title) or `pano query <collection> '<where>' -s TERM --fields id,title` "
+                  "(title), a top-level contains in `pano query`, or `pano query <collection> '<where>' -s TERM --fields id,title` "
                   "(any field, notes included) filters client-side", file=sys.stderr)
         return e.code
     except BrokenPipeError:

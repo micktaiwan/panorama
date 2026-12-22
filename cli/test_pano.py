@@ -582,8 +582,13 @@ class PanoTest(unittest.TestCase):
         run('query', 'tasks', '{"id":{"in":["t1"]}}', '--fields', 'id')
         self.assertEqual(Fake.calls[-1][1]['where'], {'_id': {'in': ['t1']}})
 
+    def test_query_contains_is_applied_client_side(self):
+        code, out, _ = run('query', 'tasks', '{"projectId":"p1","title":{"contains":"B TASK"}}', '--fields', '_id')
+        self.assertEqual((code, out.split()), (0, ['t1']))
+        self.assertEqual(Fake.calls[-1][1]['where'], {'projectId': 'p1'})
+
     def test_unknown_where_operator_hints_the_search_flag(self):
-        code, _, err = run('query', 'tasks', '{"title":{"contains":"Relancer"}}')
+        code, _, err = run('query', 'tasks', '{"title":{"regex":"Relancer"}}')
         self.assertEqual(code, 1)
         self.assertIn('Unknown where operator', err)
         self.assertIn('-s TERM', err)
