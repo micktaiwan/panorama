@@ -54,6 +54,8 @@ nothing. Errors go to stderr with a non-zero exit code:
 
 Config: PANO_URL (default http://localhost:4000/mcp) and PANO_KEY (default: the
 Authorization header of mcpServers.panorama in ~/.claude.json, read at runtime).
+With PANO_URL unset, a refused local connection (app closed) goes to the remote instance, same
+database and key; one stderr line says so. PANO_FALLBACK_URL overrides it, empty turns it off.
 PANO_AUTHOR: default author of the tasks this shell creates.
 """
 
@@ -75,6 +77,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_URL = 'http://localhost:4000/mcp'
+REMOTE_URL = 'https://panorama.mickaelfm.me/mcp'  # same database and key as the local app
 OPEN_STATUSES = ['todo', 'in_progress', 'testing']
 PAGE = 200  # server cap of tool_collectionQuery
 
@@ -113,8 +116,21 @@ def caller_header():
     return ' '.join(parts)
 
 
-def rpc(method, params):
-    url = os.environ.get('PANO_URL', DEFAULT_URL)
+_fallback_hint = False
+
+
+def fallback_url(error):
+    """Where to resend a request the local app never received, or None. Only a refused
+    connection qualifies: after a timeout the write may have been applied."""
+    if os.environ.get('PANO_URL') or not isinstance(getattr(error, 'reason', error), ConnectionRefusedError):
+        return None
+    return os.environ.get('PANO_FALLBACK_URL', REMOTE_URL) or None
+
+
+def rpc(method, params, url=None):
+    global _fallback_hint
+    remote = url
+    url = url or os.environ.get('PANO_URL') or DEFAULT_URL
     body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
     req = urllib.request.Request(url, data=body, method='POST', headers={
         'Content-Type': 'application/json',
@@ -135,6 +151,12 @@ def rpc(method, params):
         raise PanoError(f'HTTP {e.code}: {detail}', code)
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
         reason = getattr(e, 'reason', e)
+        other = None if remote else fallback_url(e)
+        if other:
+            if not _fallback_hint:
+                _fallback_hint = True
+                print(f'pano: {url} refused the connection, using {other}', file=sys.stderr)
+            return rpc(method, params, other)
         hint = ' — start it: launchctl start com.mickaelfm.panorama' if url == DEFAULT_URL else ''
         raise PanoError(f'Panorama MCP server unreachable at {url}: {reason}{hint}', EXIT_DOWN)
     try:
@@ -848,11 +870,21 @@ def cmd_search(a):
                         + [f'{score:.3f}' if isinstance(score, (int, float)) else '-']))
 
 
+def rename_id(node):
+    """Like --fields, where keys may say 'id' for '_id', also under and/or."""
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for k, v in node.items():
+        if k in ('and', 'or') and isinstance(v, list):
+            v = [rename_id(x) for x in v]
+        out['_id' if k == 'id' and '_id' not in node else k] = v
+    return out
+
+
 def cmd_query(a):
     where = parse_json_arg(a.where, 'where') if a.where else None
-    if isinstance(where, dict) and 'id' in where and '_id' not in where:
-        # Like --fields, where keys say 'id' for '_id': the server only knows '_id'.
-        where = {('_id' if k == 'id' else k): v for k, v in where.items()}
+    where = rename_id(where)
     # The server DSL has no substring operator, but {"title": {"contains": "x"}} is what gets
     # guessed: apply it here, on top-level fields.
     contains = {}

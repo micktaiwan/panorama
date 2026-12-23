@@ -4,10 +4,6 @@ import path from 'path';
 import { Meteor } from 'meteor/meteor';
 import { MongoInternals } from 'meteor/mongo';
 
-// Imported so the trigger file is part of the server bundle, hence part of the
-// dev watch set (with a mainModule, unimported files are not watched).
-import './devRestartTrigger.js';
-
 // --- Post-sleep MongoDB recovery watchdog ---
 //
 // Problem: when the laptop sleeps, the TCP/TLS connection to the remote MongoDB
@@ -27,8 +23,10 @@ import './devRestartTrigger.js';
 // - Development: `meteor run` does NOT relaunch an exited process — any exit,
 //   even code 0, prints "Your application is crashing. Waiting for file change."
 //   and waits (meteor-tool run-app.js, outcome 'terminated'). So instead we
-//   rewrite devRestartTrigger.js: the file watcher sees the hash change and
+//   rewrite private/devRestartTrigger.txt: the file watcher sees the hash change and
 //   Meteor rebuilds + relaunches the server itself.
+//   The file lives in private/ because Meteor watches it there without bundling
+//   it: a timestamp inside the bundle made the meteor tool leak ~119 MB per restart.
 //
 // This watchdog detects wake via clock drift (a timer that should fire every
 // TICK_MS but fires much later means the machine slept), then restarts only if
@@ -96,7 +94,7 @@ function touchDevRestartTrigger() {
   // METEOR_SHELL_DIR is <app>/.meteor/local/shell, set by the meteor tool in dev.
   const shellDir = process.env.METEOR_SHELL_DIR;
   if (!shellDir) return false;
-  const trigger = path.resolve(shellDir, '..', '..', '..', 'server', 'devRestartTrigger.js');
+  const trigger = path.resolve(shellDir, '..', '..', '..', 'private', 'devRestartTrigger.txt');
   try {
     const base = fs.readFileSync(trigger, 'utf8')
       .replace(/\/\/ last wake-recovery restart:.*\n?/g, '')

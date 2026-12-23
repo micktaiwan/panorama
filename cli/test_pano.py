@@ -381,6 +381,24 @@ class PanoTest(unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertIn('unreachable', err)
 
+    def test_refused_local_app_falls_back_to_the_remote_instance(self):
+        up = os.environ.pop('PANO_URL')
+        for name, value in (('DEFAULT_URL', 'http://127.0.0.1:9/mcp'), ('_fallback_hint', False)):
+            self.addCleanup(setattr, pano, name, getattr(pano, name))
+            setattr(pano, name, value)
+        self.addCleanup(os.environ.pop, 'PANO_FALLBACK_URL', None)
+        os.environ['PANO_FALLBACK_URL'] = up
+        code, _, err = run('add', 'Do X', '--author', 'skill /x')
+        self.assertEqual(code, 0)
+        self.assertIn('refused the connection, using ' + up, err)
+        self.assertEqual(self.spooled(), [])
+        os.environ['PANO_FALLBACK_URL'] = ''
+        code, _, err = run('tools')
+        self.assertEqual(code, 4)
+        # an explicit PANO_URL is never rerouted
+        os.environ.update(PANO_URL='http://127.0.0.1:9/mcp', PANO_FALLBACK_URL=up)
+        self.assertEqual(run('tools')[0], 4)
+
     def test_invalid_json_args_exits_2(self):
         code, _, err = run('call', 'noteById', '{bad')
         self.assertEqual(code, 2)
@@ -581,6 +599,8 @@ class PanoTest(unittest.TestCase):
     def test_query_where_id_means_underscore_id(self):
         run('query', 'tasks', '{"id":{"in":["t1"]}}', '--fields', 'id')
         self.assertEqual(Fake.calls[-1][1]['where'], {'_id': {'in': ['t1']}})
+        run('query', 'tasks', '{"and":[{"id":{"in":["t1"]}},{"or":[{"id":{"eq":"t1"}}]}]}', '--fields', 'id')
+        self.assertNotIn('"id"', json.dumps(Fake.calls[-1][1]['where']))
 
     def test_query_contains_is_applied_client_side(self):
         code, out, _ = run('query', 'tasks', '{"projectId":"p1","title":{"contains":"B TASK"}}', '--fields', '_id')

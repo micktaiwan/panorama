@@ -207,7 +207,7 @@ trap 'qlog "SIGNAL TERM reçu par le script"; exit 143' TERM
 # crashing » (run-app.js). On ne relance que si Mongo répond — relancer sur un
 # réseau encore coupé rejoue exactement le crash.
 #
-# La relance se fait en réécrivant server/devRestartTrigger.js : le watcher de
+# La relance se fait en réécrivant private/devRestartTrigger.txt : le watcher de
 # meteor voit le hash changer, rebuild et relance. Même mécanisme (et même ligne
 # marqueur) que server/wakeRecovery.js, pour que les deux écrivains restent
 # idempotents sur ce fichier.
@@ -217,7 +217,7 @@ WATCHDOG_COOLDOWN_S=180     # attente minimale entre deux relances (rebuild + bo
 WATCHDOG_MAX_RESTARTS=3     # au-delà sans retour à la normale, on arrête d'insister
 HEALTHZ_EVERY_S=15          # cadence de l'aller-retour Mongo (une ecriture par sonde)
 WEDGED_GRACE_S=60           # duree d'echec continu de /healthz avant de relancer
-TRIGGER_FILE="$(dirname "$0")/server/devRestartTrigger.js"
+TRIGGER_FILE="$(dirname "$0")/private/devRestartTrigger.txt"
 
 # healthy : l'app sert ses pages · crashed : le serveur est mort, meteor attend
 # un changement de fichier · error : page d'erreur sans crash serveur (erreur de
@@ -270,26 +270,53 @@ touch_restart_trigger() {
 
 # --- Suivi mémoire de l'outil meteor ---
 #
-# Le 18/07 puis le 29/09/2026, l'outil meteor (le process node fils direct de npm,
-# pas le serveur de l'app) est mort en OOM V8 après ~18 h de session, 2 min après
-# une relance au réveil. Hypothèse non prouvée : chaque rebuild lui laisse de la
-# mémoire. On journalise son RSS à intervalle fixe et à chaque rebuild déclenché
+# L'outil meteor (le process « tools/index.js run », pas le serveur de l'app) a
+# fuité jusqu'à 4,2 Go en 11 jours : voir CLAUDE.md, « Meteor tool memory leak ».
+# On journalise son empreinte à intervalle fixe et à chaque rebuild déclenché
 # (watchdog ou wake-recovery), pour voir si la courbe monte par marches.
-# RSS != tas V8 (plafonné à 8 Go par TOOL_NODE_FLAGS), mais il suit la même pente.
+# `footprint` et pas le RSS : le RSS ignore la mémoire swappée ou compressée, et
+# affichait 98 Mo pour 4202 Mo réels.
 MEM_LOG_EVERY_S=900
+# Empreinte totale en Mo des pids donnés, « ? » si aucune mesure n'a abouti.
+footprint_mb() {
+  [ $# -gt 0 ] || { echo "?"; return; }
+  local pid
+  for pid in "$@"; do footprint "$pid" 2>/dev/null; done | LC_ALL=C awk '
+    match($0, /Footprint: [0-9.]+ [KMG]?B/) {
+      split(substr($0, RSTART, RLENGTH), f, " ")
+      mb = f[2]
+      if (f[3] == "B") mb /= 1048576; else if (f[3] == "KB") mb /= 1024; else if (f[3] == "GB") mb *= 1024
+      total += mb; n++
+    }
+    END { if (n) printf "%d", total; else printf "?" }'
+}
 meteor_mem() {
-  ps -A -o pid=,ppid=,rss= | awk -v root="$METEOR_PID" '
-    { ppid[$1] = $2; rss[$1] = $3 }
+  local pids tool
+  # Premier mot : le pid de l'outil (0 si absent) ; ensuite tout l'arbre de npm.
+  # L'outil se reconnaît à sa commande : npm est aussi parent d'un bash de log.
+  pids=$(ps -A -o pid=,ppid=,command= | LC_ALL=C awk -v root="$METEOR_PID" '
+    { ppid[$1] = $2; if ($0 ~ /\/tools\/index\.js run/) is_tool[$1] = 1 }
     END {
-      tool = 0
-      for (p in ppid) if (ppid[p] == root) tool = p
-      total = 0
+      tool = 0; list = ""
       for (p in ppid) {
         q = p
-        while (q != "" && q != 0 && q != 1) { if (q == root) { total += rss[p]; break } q = ppid[q] }
+        while (q != "" && q != 0 && q != 1) {
+          if (q == root) { list = list " " p; if (p in is_tool) tool = p; break }
+          q = ppid[q]
+        }
       }
-      printf "tool_pid=%s tool_rss=%dMB tree_rss=%dMB", tool, (tool ? rss[tool] : 0) / 1024, total / 1024
-    }'
+      print tool list
+    }')
+  # Découpage en mots voulu : une liste de pids.
+  # shellcheck disable=SC2086
+  set -- $pids
+  tool=${1:-0}
+  [ $# -gt 0 ] && shift
+  if [ "$tool" = 0 ]; then
+    printf 'tool_pid=none tool_footprint=? tree_footprint=%sMB' "$(footprint_mb "$@")"
+  else
+    printf 'tool_pid=%s tool_footprint=%sMB tree_footprint=%sMB' "$tool" "$(footprint_mb "$tool")" "$(footprint_mb "$@")"
+  fi
 }
 trigger_marker() { grep '^// last wake-recovery restart:' "$TRIGGER_FILE" 2>/dev/null; }
 last_trigger_marker=$(trigger_marker)

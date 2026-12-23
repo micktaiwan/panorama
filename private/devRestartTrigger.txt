@@ -1,0 +1,10 @@
+// Dev-only restart trigger, see server/wakeRecovery.js.
+//
+// wake-recovery and the start-local.sh watchdog restart the dev server by
+// rewriting the timestamp below: Meteor watches private/, sees the content hash
+// change and relaunches the server.
+//
+// Keep this file OUT of the server bundle (never import it). When the timestamp
+// was part of the bundle, every restart changed the bundle hash and the meteor
+// tool kept one more parsed copy in memory (about 119 MB each, never evicted).
+// last wake-recovery restart: 2026-12-23T08:28:02Z
